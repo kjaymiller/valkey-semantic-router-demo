@@ -1,0 +1,23 @@
+# OPTIONAL — only needed if you use the fnox-based mise tasks (see
+# mise.toml.example). fnox keeps secrets age-encrypted at rest so plaintext
+# connection strings never land on disk. Copy this to `fnox.toml`, then:
+#
+#   1. Generate an age keypair:   age-keygen -o age.txt
+#   2. Put the PUBLIC key (age1...) in `recipients` below.
+#   3. Populate secrets:          mise run secrets-init  (and `mise run setup`)
+#
+# fnox writes the encrypted [secrets] block back into your local `fnox.toml`.
+# `fnox.toml` and `age.txt` are gitignored — do not commit them.
+
+default_provider = "age"
+
+[providers.age]
+type = "age"
+recipients = ["age1your_public_key_goes_here"]
+
+# Populated by `mise run secrets-init` / `mise run save-outputs`:
+# [secrets]
+# TF_VAR_aiven_api_token = { provider = "age", value = "..." }
+# TF_VAR_aiven_project   = { provider = "age", value = "..." }
+# VALKEY_URL             = { provider = "age", value = "..." }
+# VALKEY_HOST            = { provider = "age", value = "..." }

@@ -1,0 +1,15 @@
+# Credentials are normally supplied from fnox (age-encrypted) as TF_VAR_*
+# environment variables — see `mise run secrets-init` and `mise run setup`,
+# which run tofu under `fnox exec`. This file is only a fallback for running
+# tofu by hand.
+#
+# Copy this file to terraform.tfvars and fill in the values.
+# terraform.tfvars is gitignored.
+
+aiven_api_token = "your-aiven-api-token"
+aiven_project   = "your-aiven-project-name"
+
+# Optional overrides — defaults are sensible for a small dev/test setup.
+# service_prefix = "semantic-router"
+# cloud_name     = "aws-us-east-1"
+# valkey_plan    = "startup-4"

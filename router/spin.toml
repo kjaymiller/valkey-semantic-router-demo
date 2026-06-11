@@ -1,0 +1,35 @@
+spin_manifest_version = 2
+
+[application]
+name = "semantic-router"
+version = "0.1.0"
+authors = ["Aiven Labs"]
+description = "Embed user input, vector-search Aiven for Valkey, and route to a workflow — all inside a Spin component."
+
+[[trigger.http]]
+route = "/..."
+component = "router"
+
+[variables]
+# Full Aiven for Valkey connection URI, including credentials. TLS (rediss://).
+# Supplied at runtime, never committed:
+#   SPIN_VARIABLE_valkey_address="$(tofu -chdir=../infra output -raw valkey_url)"
+valkey_address = { required = true, secret = true }
+
+# The same service as host:port only (no credentials). Used to grant outbound
+# network access — allowed_outbound_hosts can't carry a userinfo component.
+#   SPIN_VARIABLE_valkey_host="rediss://your-service.aivencloud.com:12345"
+valkey_host = { required = true }
+
+[component.router]
+source = "app.wasm"
+# Grant the component the embedding model and outbound access to Valkey.
+ai_models = ["all-minilm-l6-v2"]
+allowed_outbound_hosts = ["{{ valkey_host }}"]
+# Pass the connection URI through to the component as a Spin variable.
+[component.router.variables]
+valkey_address = "{{ valkey_address }}"
+
+[component.router.build]
+command = "componentize-py -w spin-http componentize app -o app.wasm"
+watch = ["*.py", "requirements.txt"]

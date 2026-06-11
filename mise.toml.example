@@ -1,0 +1,89 @@
+# OPTIONAL — only if you like `mise` for pinning tools and running tasks.
+# The lab works fine without it: a `.env` file plus `uv run` and `spin build`
+# is all you need (see the README Quickstart). Copy this to `mise.toml` to use
+# these tasks.
+#
+# These tasks layer fnox (age-encrypted secrets) on top of OpenTofu so the
+# Aiven API token and connection URL never touch disk in plaintext. If you
+# prefer that flow, also copy `fnox.toml.example` to `fnox.toml`.
+
+[tools]
+opentofu = "latest"
+uv = "latest"
+spin = "latest"
+age = "latest"
+fnox = "latest"
+
+# ── Secrets ────────────────────────────────────────────────────────────────
+[tasks.secrets-init]
+description = "Prompt for the Aiven tofu inputs and store them in fnox (age-encrypted)."
+shell = "bash -c"
+run = """
+set -euo pipefail
+read -rsp "Aiven API token: " token; echo
+read -rp  "Aiven project name: " project
+printf '%s' "$token"   | fnox set TF_VAR_aiven_api_token
+printf '%s' "$project" | fnox set TF_VAR_aiven_project
+echo "Stored TF_VAR_aiven_api_token and TF_VAR_aiven_project in fnox."
+"""
+
+# ── Infrastructure (OpenTofu) ────────────────────────────────────────────────
+[tasks.plan]
+description = "Show the OpenTofu plan for the Aiven for Valkey service."
+dir = "infra"
+shell = "bash -c"
+run = """
+set -euo pipefail
+fnox exec -- tofu init -input=false
+fnox exec -- tofu plan
+"""
+
+[tasks.setup]
+description = "Provision Aiven for Valkey, then save its URL into fnox."
+dir = "infra"
+shell = "bash -c"
+run = """
+set -euo pipefail
+fnox exec -- tofu init -input=false
+fnox exec -- tofu apply -auto-approve
+mise run save-outputs
+"""
+
+[tasks.save-outputs]
+description = "Read the tofu output and store VALKEY_URL + the host-only form in fnox."
+dir = "infra"
+shell = "bash -c"
+run = """
+set -euo pipefail
+VALKEY_URL=$(tofu output -raw valkey_url)
+VALKEY_HOST="rediss://$(echo "$VALKEY_URL" | sed -E 's#.*@##')"
+printf '%s' "$VALKEY_URL"  | fnox set VALKEY_URL
+printf '%s' "$VALKEY_HOST" | fnox set VALKEY_HOST
+echo "Saved VALKEY_URL and VALKEY_HOST to fnox."
+"""
+
+[tasks.destroy]
+description = "Tear down the Aiven for Valkey service."
+dir = "infra"
+shell = "bash -c"
+run = "fnox exec -- tofu destroy"
+
+# ── Application ──────────────────────────────────────────────────────────────
+[tasks.load]
+description = "Embed the intents and build the Valkey Search index (secrets from fnox)."
+shell = "bash -c"
+run = "fnox exec -- uv run loader/load_intents.py --check"
+
+[tasks.serve]
+description = "Build and run the Spin router, wiring the Valkey vars from fnox."
+dir = "router"
+shell = "bash -c"
+run = """
+set -euo pipefail
+pip install -q -r requirements.txt
+fnox exec -- bash -c '
+  export SPIN_VARIABLE_valkey_address="$VALKEY_URL"
+  export SPIN_VARIABLE_valkey_host="$VALKEY_HOST"
+  spin build --up
+'
+"""

@@ -1,0 +1,18 @@
+[project]
+name = "semantic-router-demo"
+version = "0.1.0"
+description = "Offline loader for the Spin + Aiven for Valkey semantic router demo. Embeds intent exemplars and builds the Valkey Search HNSW index the Spin router queries."
+requires-python = ">=3.10"
+readme = "README.md"
+dependencies = [
+    "valkey>=6.0.0",
+    "numpy>=1.26.0",
+    "python-dotenv>=1.0.0",
+    "sentence-transformers>=3.0.0",
+]
+
+# The loader is run as a script — `uv run loader/load_intents.py` — so no
+# package build is needed. uv reads the dependencies above and builds the
+# environment on first run.
+[tool.uv]
+package = false

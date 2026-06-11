@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Spin build output + downloaded model weights
+router/app.wasm
+.spin/
+
+# Local config & secrets — copy the *.example files and fill in your own.
+# Never commit real connection strings or private keys.
+.env
+mise.toml
+fnox.toml
+*.key
+age.txt
+
+# Tofu / Terraform — state can hold plaintext credentials; .terraform/ is a
+# large provider download. Both are regenerated locally by `tofu init/apply`.
+infra/terraform.tfvars
+infra/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfstate.lock.info
+
+# Scratch
+*.tmp

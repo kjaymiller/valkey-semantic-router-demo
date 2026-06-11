@@ -1,0 +1,5 @@
+# Pinned to the spin-sdk / componentize-py pair this component was written
+# against. spin-sdk 3.4.x provides the class-based http.IncomingHandler,
+# llm.generate_embeddings, and the scalar redis.execute used in app.py.
+spin-sdk == 3.4.1
+componentize-py == 0.17.2
