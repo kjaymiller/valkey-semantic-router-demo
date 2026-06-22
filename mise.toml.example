@@ -9,8 +9,14 @@
 
 [tools]
 opentofu = "latest"
+# uv runs the offline loader and the boto3 Bedrock client (Python).
 uv = "latest"
-spin = "latest"
+# Fermyon Spin — the WebAssembly framework that builds & runs the router.
+# Pin the ubi/GitHub source explicitly: the bare `spin` registry alias resolves
+# to Spinnaker's unrelated CLI, not this.
+"ubi:fermyon/spin" = "4"
+# The router component is Rust → Wasm. Rust ships the wasm32-wasip1 target.
+rust = { version = "stable", components = "rustfmt,clippy", targets = "wasm32-wasip1" }
 age = "latest"
 fnox = "latest"
 
@@ -50,16 +56,15 @@ mise run save-outputs
 """
 
 [tasks.save-outputs]
-description = "Read the tofu output and store VALKEY_URL + the host-only form in fnox."
+description = "Read the tofu output and store VALKEY_URL in fnox."
 dir = "infra"
 shell = "bash -c"
+# Only VALKEY_URL is stored; the serve task derives the host-only form from it.
 run = """
 set -euo pipefail
 VALKEY_URL=$(tofu output -raw valkey_url)
-VALKEY_HOST="rediss://$(echo "$VALKEY_URL" | sed -E 's#.*@##')"
-printf '%s' "$VALKEY_URL"  | fnox set VALKEY_URL
-printf '%s' "$VALKEY_HOST" | fnox set VALKEY_HOST
-echo "Saved VALKEY_URL and VALKEY_HOST to fnox."
+printf '%s' "$VALKEY_URL" | fnox set VALKEY_URL
+echo "Saved VALKEY_URL to fnox."
 """
 
 [tasks.destroy]
@@ -70,7 +75,7 @@ run = "fnox exec -- tofu destroy"
 
 # ── Application ──────────────────────────────────────────────────────────────
 [tasks.load]
-description = "Embed the intents and build the Valkey Search index (secrets from fnox)."
+description = "Embed the complexity exemplars and build the Valkey Search index (secrets from fnox)."
 shell = "bash -c"
 run = "fnox exec -- uv run loader/load_intents.py --check"
 
@@ -78,12 +83,26 @@ run = "fnox exec -- uv run loader/load_intents.py --check"
 description = "Build and run the Spin router, wiring the Valkey vars from fnox."
 dir = "router"
 shell = "bash -c"
+# valkey_host is the credential-free rediss://host:port form the outbound
+# allowlist needs. We derive it inline from VALKEY_URL, so only VALKEY_URL has
+# to live in fnox — no separate VALKEY_HOST secret required.
+#
+# We pass both as `spin --variable` flags rather than SPIN_VARIABLE_* env vars:
+# the env-var provider doesn't survive the fnox/mise process nesting, so spin
+# reports "no provider resolved" for the required variables. Explicit flags are
+# unambiguous.
 run = """
 set -euo pipefail
-pip install -q -r requirements.txt
 fnox exec -- bash -c '
-  export SPIN_VARIABLE_valkey_address="$VALKEY_URL"
-  export SPIN_VARIABLE_valkey_host="$VALKEY_HOST"
-  spin build --up
+  vh="rediss://$(echo "$VALKEY_URL" | sed -E "s#.*@##")"
+  spin build --up --variable valkey_address="$VALKEY_URL" --variable valkey_host="$vh"
 '
 """
+
+[tasks.converse]
+description = "Route a prompt and run the chosen Bedrock model. Usage: mise run converse -- \"your prompt\""
+shell = "bash -c"
+# Closes the loop: client/converse.py asks the running router for a model id,
+# then calls Bedrock Converse. boto3 picks up AWS_BEARER_TOKEN_BEDROCK (or the
+# standard AWS credential chain) and AWS_REGION from fnox/the environment.
+run = "fnox exec -- uv run --extra client client/converse.py \"$@\""

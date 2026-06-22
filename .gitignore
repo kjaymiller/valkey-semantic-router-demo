@@ -25,3 +25,4 @@ infra/.terraform/
 
 # Scratch
 *.tmp
+router/target/

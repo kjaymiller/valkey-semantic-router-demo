@@ -1,7 +1,7 @@
 # infra — Aiven for Valkey via OpenTofu
 
 Provisions one **Aiven for Valkey** service. That service is the entire data
-plane for the demo: it stores the intent exemplars as Hashes and serves the
+plane for the demo: it stores the complexity exemplars as Hashes and serves the
 Valkey Search HNSW vector index the router queries on every request. There is
 no separate vector database and nothing to host yourself.
 

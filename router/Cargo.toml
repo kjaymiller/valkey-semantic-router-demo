@@ -1,0 +1,19 @@
+[package]
+name = "router"
+version = "0.1.0"
+edition = "2021"
+authors = ["Aiven Labs"]
+description = "Embed an incoming prompt, vector-search Aiven for Valkey, and pick the right-sized Bedrock model — all inside a Spin component."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Spin SDK: the http_component entry point, in-component llm embeddings, the
+# scalar-only redis interface, and application variable lookup.
+spin-sdk = "5.2.0"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace]

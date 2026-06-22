@@ -1,4 +1,4 @@
-"""Seed Aiven for Valkey with the intent vectors the router searches.
+"""Seed Aiven for Valkey with the complexity vectors the router searches.
 
 This is the only place `valkey-py` runs. It executes once, offline, before the
 demo: it embeds every example utterance from `intents.py`, writes each as a
@@ -27,13 +27,13 @@ import valkey
 from dotenv import load_dotenv
 from sentence_transformers import SentenceTransformer
 
-from intents import INTENTS
+from intents import TASK_CLASSES
 
 # Spin's built-in embedding model. Must match what the router asks Spin for.
 EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 
-INDEX = "intents_idx"
-PREFIX = "intent:"
+INDEX = "tiers_idx"
+PREFIX = "task:"
 
 
 def embed(model: SentenceTransformer, text: str) -> bytes:
@@ -43,11 +43,11 @@ def embed(model: SentenceTransformer, text: str) -> bytes:
 
 
 def create_index(c: valkey.Valkey, dim: int) -> None:
-    """(Re)create the HNSW vector index over `intent:*` Hashes.
+    """(Re)create the HNSW vector index over `task:*` Hashes.
 
-    The index also carries the `workflow`, `intent_id`, and `example` fields so
-    a single FT.SEARCH hit tells the router everything it needs to route —
-    there is no second lookup table to keep in sync.
+    The index also carries the `tier` and `label` fields so a single FT.SEARCH
+    hit tells the router everything it needs to pick a model — there is no
+    second lookup table to keep in sync.
     """
     try:
         c.execute_command("FT.DROPINDEX", INDEX)
@@ -59,8 +59,7 @@ def create_index(c: valkey.Valkey, dim: int) -> None:
         "ON", "HASH",
         "PREFIX", "1", PREFIX,
         "SCHEMA",
-        "intent_id", "TAG",
-        "workflow",  "TAG",
+        "tier",      "TAG",
         "label",     "TEXT",
         "example",   "TEXT",
         "embedding", "VECTOR", "HNSW", "6",
@@ -79,18 +78,17 @@ def load(c: valkey.Valkey, model: SentenceTransformer) -> int:
         c.delete(*old)
 
     n = 0
-    for intent in INTENTS:
-        for i, example in enumerate(intent.examples):
-            key = f"{PREFIX}{intent.id}:{i}"
+    for task_class in TASK_CLASSES:
+        for i, example in enumerate(task_class.examples):
+            key = f"{PREFIX}{task_class.tier}:{i}"
             c.hset(key, mapping={
-                "intent_id": intent.id,
-                "workflow": intent.workflow,
-                "label": intent.label,
+                "tier": task_class.tier,
+                "label": task_class.label,
                 "example": example,
                 "embedding": embed(model, example),
             })
             n += 1
-    print(f"Loaded {n} intent vectors across {len(INTENTS)} intents")
+    print(f"Loaded {n} example vectors across {len(TASK_CLASSES)} tiers")
     return n
 
 
@@ -103,22 +101,24 @@ def sample_query(c: valkey.Valkey, model: SentenceTransformer, text: str) -> Non
     data the router will actually see.
     """
     qvec = embed(model, text)
+    # The KNN clause already returns the k nearest; we re-rank locally with an
+    # exact cosine after HMGET, so we don't ask the server to SORTBY the score
+    # field (some Valkey versions reject sorting on the KNN result alias).
     raw = c.execute_command(
         "FT.SEARCH", INDEX,
         "*=>[KNN 3 @embedding $vec AS score]",
         "PARAMS", "2", "vec", qvec,
-        "SORTBY", "score",
         "NOCONTENT",
         "DIALECT", "2",
     )
     # NOCONTENT reply: [total, key1, key2, ...]
     keys = [k.decode() if isinstance(k, bytes) else k for k in raw[1:]]
-    print(f'\n  query: {text!r}')
+    print(f'\n  prompt: {text!r}')
     for key in keys:
-        workflow, label, example = c.execute_command(
-            "HMGET", key, "workflow", "label", "example",
+        tier, label, example = c.execute_command(
+            "HMGET", key, "tier", "label", "example",
         )
-        print(f"    → {workflow.decode():<12} ({label.decode()})  via {example.decode()!r}")
+        print(f"    → {tier.decode():<9} ({label.decode()})  via {example.decode()!r}")
 
 
 def main() -> None:
@@ -140,10 +140,10 @@ def main() -> None:
     if "--check" in sys.argv:
         print("\nSample routes (this is exactly what the router will resolve):")
         for probe in [
-            "my parcel still hasn't shown up",
-            "the website throws an error when I sign in",
-            "I'd like my money back for the jacket",
-            "what does the enterprise tier cost",
+            "what's the capital of Japan",
+            "reformat these values as a JSON object",
+            "design a zero-downtime migration off our monolith",
+            "diagnose why our distributed transaction leaves orphaned rows",
         ]:
             sample_query(c, model, probe)
 
