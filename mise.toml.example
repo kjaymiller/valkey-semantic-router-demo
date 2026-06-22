@@ -75,9 +75,17 @@ run = "fnox exec -- tofu destroy"
 
 # ── Application ──────────────────────────────────────────────────────────────
 [tasks.load]
-description = "Embed the complexity exemplars and build the Valkey Search index (secrets from fnox)."
+description = "Embed the complexity exemplars and build the Valkey Search index (secrets from fnox). Restores taught exemplars from the dump file if present."
 shell = "bash -c"
 run = "fnox exec -- uv run loader/load_intents.py --check"
+
+[tasks.dump]
+description = "Export the runtime-taught corpus (task:taught:*) to loader/corpus_dump.json so it survives a reseed or tofu destroy."
+shell = "bash -c"
+# Read-only: pulls what the router was taught at runtime out of Valkey into a
+# JSON file in the repo. Run this before `mise run destroy`; the next `load`
+# re-adds them on top of the built-ins from intents.py.
+run = "fnox exec -- uv run loader/load_intents.py --dump"
 
 [tasks.serve]
 description = "Build and run the Spin router, wiring the Valkey vars from fnox."
@@ -102,7 +110,21 @@ fnox exec -- bash -c '
 [tasks.converse]
 description = "Route a prompt and run the chosen Bedrock model. Usage: mise run converse -- \"your prompt\""
 shell = "bash -c"
-# Closes the loop: client/converse.py asks the running router for a model id,
-# then calls Bedrock Converse. boto3 picks up AWS_BEARER_TOKEN_BEDROCK (or the
-# standard AWS credential chain) and AWS_REGION from fnox/the environment.
-run = "fnox exec -- uv run --extra client client/converse.py \"$@\""
+# Closes the loop: client/converse.py asks the running router (mise run serve,
+# in another terminal) for a model id, then calls Bedrock Converse. boto3 picks
+# up AWS_BEARER_TOKEN_BEDROCK (or the standard AWS credential chain) and
+# AWS_REGION from fnox/the environment.
+# NOTE: mise appends the args after `--` to this command automatically — do NOT
+# add "$@" (it's passed literally, not shell-expanded).
+run = "fnox exec -- uv run --extra client client/converse.py"
+
+[tasks.teach]
+description = "Teach the router a new exemplar so similar prompts route to TIER. Usage: mise run teach -- frontier \"your prompt\""
+shell = "bash -c"
+# The write side of the feedback loop: add a prompt to the corpus (POST /corpus,
+# via the client's --teach) so the router learns to route similar prompts to
+# that tier. --decide-only means it teaches + prints the route without calling
+# Bedrock, so no AWS creds are needed — just the router running (mise run serve).
+# mise appends `<tier> "<prompt>"` after the baked-in flags, so --teach takes the
+# tier and the prompt is the positional text. No fnox secrets needed.
+run = "uv run --extra client client/converse.py --decide-only --teach"
