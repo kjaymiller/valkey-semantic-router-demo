@@ -32,6 +32,26 @@ uv run client/converse.py --decide-only "summarize this paragraph"
 Output shows the chosen tier and model, the answer, and the token usage with a
 rough cost estimate — so the right-sizing payoff is visible per call.
 
+## Override the route, and teach it
+
+When the router picks the wrong tier — or you just want to pin a prompt to a
+model — override it, and optionally make that override stick:
+
+```bash
+# Force this call onto the frontier model, ignoring the route
+uv run client/converse.py --force frontier "a borderline prompt"
+
+# Force the model AND add the prompt to the corpus, so similar prompts route
+# to that tier on their own next time (the router learns it — no loader re-run)
+uv run client/converse.py --teach frontier "a prompt I want treated as hard"
+uv run client/converse.py --teach cheap   "a prompt that's fine on the small model"
+```
+
+`--force` pins the model for this one call; `--teach` does that *and* writes the
+prompt to Valkey as a new exemplar via the router's `POST /corpus` route. Teach
+runs before the Bedrock call (and works with `--decide-only`), so the corpus is
+updated even if you don't run the model. Both take `cheap` or `frontier`.
+
 ## Env
 
 | Var | Default | What |
