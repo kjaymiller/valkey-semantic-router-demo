@@ -128,3 +128,16 @@ shell = "bash -c"
 # mise appends `<tier> "<prompt>"` after the baked-in flags, so --teach takes the
 # tier and the prompt is the positional text. No fnox secrets needed.
 run = "uv run --extra client client/converse.py --decide-only --teach"
+
+[tasks.analytics]
+description = "Show the queries delivered so far and the estimated savings (GET /analytics)."
+shell = "bash -c"
+# Read-only curl against the running router (mise run serve). No secrets, no AWS
+# creds — just the queries logged so far and the savings vs. a frontier-everything
+# baseline. Honors ROUTER_URL like the client; defaults to localhost:3000.
+run = 'curl -s "${ROUTER_URL:-http://localhost:3000}/analytics" | jq'
+
+[tasks.breakdown]
+description = "Roll the logged decisions up per model: prompts, cost, and savings each (GET /breakdown)."
+shell = "bash -c"
+run = 'curl -s "${ROUTER_URL:-http://localhost:3000}/breakdown" | jq'
