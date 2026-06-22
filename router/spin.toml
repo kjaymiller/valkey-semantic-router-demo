@@ -30,6 +30,20 @@ valkey_host = { required = true }
 model_frontier = { default = "eu.anthropic.claude-opus-4-8" }
 model_cheap = { default = "eu.amazon.nova-micro-v1:0" }
 
+# Analytics cost model. The router is decision-only — it never sees real token
+# counts (those come back from Bedrock, downstream in the client) — so it
+# estimates per-call cost from a fixed, assumed token profile and a price table.
+# That's enough to answer the only analytics question that matters here: how
+# much cheaper is right-sized routing than sending everything to the frontier
+# model? `pricing` is a JSON object of model id → [input, output] USD per 1M
+# tokens; keep it in sync with client/converse.py. Illustrative prices only —
+# confirm current Bedrock pricing for your region before quoting them.
+pricing = { default = '{"eu.anthropic.claude-opus-4-8":[15.0,75.0],"eu.amazon.nova-micro-v1:0":[0.035,0.14],"us.anthropic.claude-opus-4-8":[15.0,75.0],"us.amazon.nova-micro-v1:0":[0.035,0.14]}' }
+# The assumed token profile for a single call, used to turn the per-1M prices
+# above into a per-call cost estimate.
+assumed_input_tokens = { default = "500" }
+assumed_output_tokens = { default = "300" }
+
 [component.router]
 source = "target/wasm32-wasip1/release/router.wasm"
 # Grant the component the embedding model and outbound access to Valkey.
@@ -40,6 +54,9 @@ allowed_outbound_hosts = ["{{ valkey_host }}"]
 valkey_address = "{{ valkey_address }}"
 model_frontier = "{{ model_frontier }}"
 model_cheap = "{{ model_cheap }}"
+pricing = "{{ pricing }}"
+assumed_input_tokens = "{{ assumed_input_tokens }}"
+assumed_output_tokens = "{{ assumed_output_tokens }}"
 
 [component.router.build]
 command = "cargo build --target wasm32-wasip1 --release"
