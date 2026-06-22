@@ -8,6 +8,14 @@ needs Python or this script.
 
     uv run loader/load_intents.py          # build index + load vectors
     uv run loader/load_intents.py --check  # also run a sample KNN query
+    uv run loader/load_intents.py --dump   # export the corpus to JSON (backup)
+
+The router can be *taught* new exemplars at runtime (POST /corpus), which live
+only in Valkey under `task:taught:*`. A reseed here — and especially a
+`tofu destroy` — wipes them. So `--dump` exports every `task:*` exemplar to a
+JSON file, and a normal load re-adds any taught exemplars from that file after
+seeding the built-ins from `intents.py`. Dump before you tear down; the
+knowledge the router learned then survives the next load.
 
 Embedding parity is the one thing that matters here. The router embeds the
 caller's text with Spin's built-in `all-minilm-l6-v2` (384-dim). We embed the
@@ -19,6 +27,7 @@ L2-normalizes.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 
@@ -34,6 +43,15 @@ EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 
 INDEX = "tiers_idx"
 PREFIX = "task:"
+# Runtime-taught exemplars (POST /corpus) get this sub-prefix; the built-ins
+# from intents.py use `task:{tier}:{i}`. Dump/reload only carries the taught
+# ones — the built-ins are already in intents.py, the source of truth.
+TAUGHT_PREFIX = "task:taught:"
+
+# Where --dump writes and a load reads the taught corpus back from. Lives next
+# to this script so it travels with the repo checkout, not the (destroyable)
+# Valkey service. Override with CORPUS_DUMP.
+DUMP_PATH = os.getenv("CORPUS_DUMP", os.path.join(os.path.dirname(__file__), "corpus_dump.json"))
 
 
 def embed(model: SentenceTransformer, text: str) -> bytes:
@@ -92,6 +110,69 @@ def load(c: valkey.Valkey, model: SentenceTransformer) -> int:
     return n
 
 
+def dump_corpus(c: valkey.Valkey, path: str = DUMP_PATH) -> int:
+    """Export the runtime-taught exemplars (`task:taught:*`) to a JSON file.
+
+    Only the taught exemplars are dumped — the built-ins live in `intents.py`,
+    which is the source of truth and is always reloaded. We store the text,
+    tier, and label (not the raw embedding bytes): a reload re-embeds, so the
+    file stays human-readable, diffable, and independent of the vector format.
+    Returns the number exported.
+    """
+    records = []
+    for key in c.scan_iter(match=f"{TAUGHT_PREFIX}*"):
+        fields = c.hgetall(key)
+        # decode_responses=False, so keys/values come back as bytes.
+        get = lambda f: (fields.get(f.encode()) or b"").decode()
+        records.append({
+            "tier": get("tier"),
+            "label": get("label"),
+            "example": get("example"),
+        })
+    # Sort for a stable, diff-friendly file regardless of SCAN order.
+    records.sort(key=lambda r: (r["tier"], r["example"]))
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    print(f"Dumped {len(records)} taught exemplar(s) to {path}")
+    return len(records)
+
+
+def reload_taught(c: valkey.Valkey, model: SentenceTransformer, path: str = DUMP_PATH) -> int:
+    """Re-add taught exemplars from a dump file after the built-ins are loaded.
+
+    `load` wipes every `task:*` key (including taught ones) for an idempotent
+    reseed, so this restores them from the JSON `--dump` wrote. No-op if the
+    file is missing or empty. Re-embeds each text with the current model and
+    re-keys sequentially, so the result is independent of the original ids.
+    Returns the number restored.
+    """
+    if not os.path.exists(path):
+        return 0
+    with open(path, encoding="utf-8") as f:
+        try:
+            records = json.load(f)
+        except json.JSONDecodeError:
+            print(f"  ! {path} is not valid JSON — skipping taught reload")
+            return 0
+    n = 0
+    for rec in records:
+        tier, example = rec.get("tier"), rec.get("example")
+        if not tier or not example:
+            continue  # skip malformed rows rather than poison the index
+        key = f"{TAUGHT_PREFIX}{n}"
+        c.hset(key, mapping={
+            "tier": tier,
+            "label": rec.get("label") or "",
+            "example": example,
+            "embedding": embed(model, example),
+        })
+        n += 1
+    if n:
+        print(f"Restored {n} taught exemplar(s) from {path}")
+    return n
+
+
 def sample_query(c: valkey.Valkey, model: SentenceTransformer, text: str) -> None:
     """Run the same NOCONTENT KNN the router runs, then resolve the winner.
 
@@ -127,15 +208,33 @@ def main() -> None:
     if not url:
         sys.exit("VALKEY_URL is not set. Copy .env.example to .env and fill it in.")
 
+    # decode_responses=False: embeddings are raw bytes, not UTF-8.
+    c = valkey.Valkey.from_url(url, decode_responses=False)
+
+    # --dump just reads what's already in Valkey — no embedding model needed.
+    if "--dump" in sys.argv:
+        dump_corpus(c)
+        return
+
     print(f"Loading embedding model {EMBED_MODEL} (first run downloads ~90 MB)...")
     model = SentenceTransformer(EMBED_MODEL)
     dim = model.get_sentence_embedding_dimension()
 
-    # decode_responses=False: embeddings are raw bytes, not UTF-8.
-    c = valkey.Valkey.from_url(url, decode_responses=False)
+    # Safety net: if this service already holds taught exemplars, back them up
+    # before the wipe below clears them — so reseeding a *live* service doesn't
+    # silently lose what the router learned, even if you forgot to --dump. We
+    # only write the file when there's something to save, so this never clobbers
+    # an existing dump with an empty list (e.g. loading into a fresh service
+    # after a destroy — there the file on disk is the thing we want to reload).
+    if next(c.scan_iter(match=f"{TAUGHT_PREFIX}*"), None) is not None:
+        dump_corpus(c)
 
     create_index(c, dim)
     load(c, model)
+    # Restore any runtime-taught exemplars a previous --dump saved. `load` wiped
+    # them with the rest of task:*, so re-add them so a reseed keeps what the
+    # router learned. No-op when there's no dump file.
+    reload_taught(c, model)
 
     if "--check" in sys.argv:
         print("\nSample routes (this is exactly what the router will resolve):")
