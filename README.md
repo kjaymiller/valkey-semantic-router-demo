@@ -120,6 +120,19 @@ curl -s localhost:3000 -d '{"text":"what is the capital of Japan"}' | jq
 
 curl -s localhost:3000 -d '{"text":"design a zero-downtime database migration"}' | jq
 # → { "tier": "frontier", "model": "eu.anthropic.claude-opus-4-8", ... }
+
+# Every decision is logged — see the queries delivered and estimated savings:
+curl -s localhost:3000/analytics | jq
+# → { "summary": { "queries_delivered": 2, "estimated_savings_usd": 0.03, ... }, ... }
+
+# Or roll it up per model — prompts, cost, and savings for each:
+curl -s localhost:3000/breakdown | jq
+# → { "by_model": { "...nova-micro...": { "prompts": 8, ... } }, "totals": { ... } }
+
+# Wrong tier? Override one call with force_tier, or teach the router for good:
+curl -s localhost:3000 -d '{"text":"a borderline prompt","force_tier":"frontier"}' | jq
+curl -s localhost:3000/corpus -d '{"text":"treat prompts like this as hard","tier":"frontier"}' | jq
+# → the new exemplar is indexed immediately; similar prompts now route to frontier
 ```
 
 To actually run the chosen model, use the client (needs AWS creds + Bedrock
@@ -131,6 +144,14 @@ uv run client/converse.py "summarize this paragraph in one line: ..."
 # → routes to the cheap model, calls Bedrock Converse, prints answer + token cost
 ```
 
+Taught the router anything at runtime (`POST /corpus`)? Export it first so it
+survives the teardown — `tofu destroy` deletes the whole Valkey service:
+
+```bash
+uv run loader/load_intents.py --dump   # → loader/corpus_dump.json
+```
+
+The next `load` re-adds those exemplars on top of the built-ins automatically.
 When you're done, stop the meter: `tofu -chdir=infra destroy`.
 
 ## Why right-size?
@@ -149,6 +170,10 @@ and paying them only when the task earns it.
 > Prices are illustrative — **confirm current Bedrock pricing** for your region.
 > Swap either model in `router/spin.toml` (`model_frontier` / `model_cheap`)
 > without re-seeding Valkey.
+
+To see the savings on *your* traffic, the router logs every decision and
+`GET /analytics` adds them up — actual cost vs. a frontier-everything baseline.
+See [`router/README.md`](router/README.md#analytics-estimated-savings).
 
 ### Going further: cache the answers
 
