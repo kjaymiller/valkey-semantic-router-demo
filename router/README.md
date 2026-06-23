@@ -78,6 +78,15 @@ curl -s localhost:3000 -d '{"text":"design a zero-downtime database migration"}'
 To route *and* run the chosen model, use the client (boto3 + AWS creds):
 see [`../client/README.md`](../client/README.md).
 
+Other router routes are also exposed by the client:
+
+| Method | Path | Client command |
+|--------|------|----------------|
+| `POST` | `/` | `uv run client/converse.py decide "<prompt>"` |
+| `POST` | `/corpus` | `uv run client/converse.py teach TIER "<prompt>"` |
+| `GET` | `/analytics` | `uv run client/converse.py analytics` |
+| `GET` | `/breakdown` | `uv run client/converse.py breakdown` |
+
 Response shape:
 
 ```json

@@ -42,16 +42,6 @@ flowchart LR
     client --> frontier["Claude Opus/(complex prompts)"]
 ```
 
-## The three phases
-
-This demo is the middle of a three-part arc:
-
-| Phase | What it is | Where it lives |
-|-------|------------|----------------|
-| **1 — One-pager** | The problem and the pitch | done (not in this repo) |
-| **2 — Demo** | This repo: a working router you can `curl` | `router/`, `loader/`, `infra/` |
-| **3 — Workshop** | A guided, build-it-yourself lab | [`docs/phase-3-workshop.md`](docs/phase-3-workshop.md) |
-
 ## How it works
 
 - **Spin embeds in-component.** `llm.generate_embeddings("all-minilm-l6-v2", …)`
@@ -140,7 +130,7 @@ model access — see [`client/README.md`](client/README.md)):
 
 ```bash
 uv sync --extra client
-uv run client/converse.py "summarize this paragraph in one line: ..."
+uv run client/converse.py converse "summarize this paragraph in one line: ..."
 # → routes to the cheap model, calls Bedrock Converse, prints answer + token cost
 ```
 
@@ -153,6 +143,54 @@ uv run loader/load_intents.py --dump   # → loader/corpus_dump.json
 
 The next `load` re-adds those exemplars on top of the built-ins automatically.
 When you're done, stop the meter: `tofu -chdir=infra destroy`.
+
+## The `converse` client commands
+
+`client/converse.py` exposes every router route. The `converse` command closes
+the loop: it POSTs your prompt to the router, reads the chosen `model` id, and
+runs the prompt through that model on Bedrock's **Converse** API.
+
+```bash
+# Route a prompt and run it on the chosen model (prints answer + token cost)
+uv run client/converse.py converse "what's the capital of Japan"          # → cheap model
+uv run client/converse.py converse "design a zero-downtime DB migration"  # → frontier model
+
+# Just print the routing decision — no Bedrock call, no AWS creds needed
+uv run client/converse.py decide "summarize this paragraph"
+
+# Teach a new exemplar into the live corpus
+uv run client/converse.py teach frontier "debug a distributed transaction leak"
+
+# Read router-side estimates from logged decisions
+uv run client/converse.py analytics
+uv run client/converse.py breakdown
+```
+
+The CLI is built on [rich-click](https://github.com/ewels/rich-click), so
+`--help` and the per-call output are colourized (the cheap/frontier tiers get
+their own accents). Decisions, answers, and JSON utility responses each print in
+their own panel.
+
+| Command / option | Router route | What it does |
+|------------------|--------------|--------------|
+| `converse.py decide "<prompt>"` | `POST /` | Print only the routing decision. Runs without AWS deps. |
+| `converse.py converse "<prompt>"` | `POST /` | Route the prompt, invoke the chosen model, print the answer plus token usage and a rough cost estimate. |
+| `converse.py teach TIER "<prompt>"` | `POST /corpus` | Add a live exemplar so similar prompts route to `TIER`. |
+| `converse.py analytics` | `GET /analytics` | Show logged query counts and estimated savings. |
+| `converse.py breakdown` | `GET /breakdown` | Show estimated cost and savings by routed tier/model. |
+| `--router-url URL` | all | Spin router endpoint. Defaults to `ROUTER_URL` env or `http://localhost:3000`. |
+| `--region REGION` | `converse` only | Region for `bedrock-runtime`. Defaults to `AWS_REGION` env or `us-east-1`. |
+| `--help` | all | Show the rich usage screen. |
+
+The two connection options also read from env vars, so either works:
+
+| Var | Default | What |
+|-----|---------|------|
+| `ROUTER_URL` | `http://localhost:3000` | the running Spin router |
+| `AWS_REGION` | `us-east-1` | region for `bedrock-runtime` |
+
+See [`client/README.md`](client/README.md) for prerequisites (AWS creds, Bedrock
+model access).
 
 ## Why right-size?
 

@@ -24,27 +24,27 @@
 //!
 //! POST a JSON body to the component:
 //!
-//!     { "text": "design a zero-downtime database migration" }
+//!   POST /            decide. Body `{ "text": "..." }` → the routing decision:
+//!                     `{ "tier", "model", "label", "confidence", "reason",
+//!                        "matched_example", "alternatives" }`. Each decision is
+//!                     logged so /analytics can report the savings.
+//!   POST /corpus      teach. Body `{ "text", "tier", "label"? }` → embeds the
+//!                     prompt and stores it as a new exemplar Hash, so similar
+//!                     prompts route to `tier` from now on. The HNSW index
+//!                     auto-indexes it; no reseed needed.
+//!   GET  /analytics   the queries routed so far and the estimated savings vs.
+//!                     sending everything to the frontier model.
+//!   GET  /breakdown   the same numbers rolled up per model/tier.
 //!
-//! and get back the routing decision:
-//!
-//!     {
-//!       "tier": "frontier",
-//!       "model": "eu.anthropic.claude-opus-4-8",
-//!       "label": "Complex — frontier model",
-//!       "confidence": 0.74,
-//!       "matched_example": "Plan a zero-downtime migration ...",
-//!       "alternatives": [ ... ]
-//!     }
-//!
-//! Why the code looks the way it does: Spin's outbound Redis/Valkey interface
-//! only returns *scalar* replies — nil / status / int / bytes, with no array
-//! case. A normal `FT.SEARCH` returns a nested array, which that interface
-//! can't represent. So we run the KNN with `NOCONTENT`, which replies with a
-//! flat `[count, key, key, ...]` list, then fetch each winner's fields with
-//! `HMGET`. To get a real similarity score (NOCONTENT omits it) we re-rank the
-//! small candidate set locally with an exact cosine — HNSW is approximate, so
-//! this exact re-rank over a handful of keys also tightens the final ordering.
+//! Why the KNN code looks the way it does: Spin's outbound Redis/Valkey
+//! interface only returns *scalar* replies and *flat* arrays — it can't
+//! represent the nested array a normal `FT.SEARCH` returns. So we run the KNN
+//! with `NOCONTENT` (a flat `[count, key, key, ...]` list), then fetch each
+//! winner's fields with `HMGET`. To get a real similarity score (NOCONTENT
+//! omits it) we re-rank the small candidate set locally with an exact cosine —
+//! HNSW is approximate, so this exact re-rank also tightens the final ordering.
+//! (Flat replies like `HGETALL`'s `[field, val, ...]` are fine — that's how
+//! /analytics reads its counters back.)
 
 use anyhow::Result;
 use serde::Serialize;
@@ -77,6 +77,12 @@ const K: usize = 5;
 
 /// The tier to escalate to when the decision is ambiguous (see below).
 const ESCALATE_TIER: &str = "frontier";
+
+/// Assumed tokens per call, used only to *estimate* savings in /analytics and
+/// /breakdown — the router never calls Bedrock, so it never sees real usage.
+/// These are deliberately round numbers; the savings figure is illustrative.
+const EST_INPUT_TOKENS: f64 = 500.0;
+const EST_OUTPUT_TOKENS: f64 = 300.0;
 
 /// Routing is decided by *which tier wins*, not by an absolute score: the
 /// nearest exemplar's tier is the answer. Spin's `all-minilm-l6-v2` produces
@@ -149,6 +155,16 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     } else {
         dot / (na * nb)
     }
+}
+
+/// Embed one string with Spin's built-in model and return the 384-dim vector.
+fn embed(text: &str) -> Result<Vec<f32>> {
+    let embed = llm::generate_embeddings(EmbeddingModel::AllMiniLmL6V2, &[text.to_string()])?;
+    embed
+        .embeddings
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("no embedding returned"))
 }
 
 /// Run an HNSW KNN with NOCONTENT and return the matched Hash keys.
@@ -519,8 +535,43 @@ fn route(conn: &Connection, text: &str) -> Result<Vec<Candidate>> {
     Ok(candidates)
 }
 
+/// Bump the decision counter for `tier`. Best-effort: a logging failure must
+/// never fail the routing call, so the caller ignores the result.
+fn log_decision(conn: &Connection, tier: &str) -> Result<()> {
+    conn.execute(
+        "HINCRBY",
+        &[
+            RedisParameter::Binary(STATS_KEY.as_bytes().to_vec()),
+            RedisParameter::Binary(tier.as_bytes().to_vec()),
+            RedisParameter::Binary(b"1".to_vec()),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Read the per-tier decision counts back from the stats Hash. HGETALL replies
+/// with a *flat* `[field, value, ...]` array, which Spin's redis interface can
+/// represent (unlike a nested FT.SEARCH reply).
+fn read_stats(conn: &Connection) -> Result<BTreeMap<String, i64>> {
+    let raw = conn.execute(
+        "HGETALL",
+        &[RedisParameter::Binary(STATS_KEY.as_bytes().to_vec())],
+    )?;
+    let mut counts = BTreeMap::new();
+    let mut it = raw.into_iter();
+    while let (Some(field), Some(value)) = (it.next(), it.next()) {
+        let (RedisResult::Binary(field), RedisResult::Binary(value)) = (field, value) else {
+            continue;
+        };
+        let tier = String::from_utf8_lossy(&field).into_owned();
+        let count = String::from_utf8_lossy(&value).parse::<i64>().unwrap_or(0);
+        counts.insert(tier, count);
+    }
+    Ok(counts)
+}
+
 #[derive(serde::Deserialize)]
-struct RequestBody {
+struct DecideBody {
     text: Option<String>,
     /// Optional override: pin the answer to this tier's model instead of
     /// trusting the KNN decision. Used to "force an answer in a model" — handy
@@ -661,12 +712,7 @@ fn decide(conn: &Connection, req: Request) -> Result<Response> {
     // Parse the request body: {"text": "..."}.
     let parsed: RequestBody = match serde_json::from_slice(req.body()) {
         Ok(p) => p,
-        Err(_) => {
-            return Ok(json_response(
-                400,
-                &serde_json::json!({"error": "body must be JSON"}),
-            ))
-        }
+        Err(_) => return Ok(json_response(400, &serde_json::json!({"error": "body must be JSON"}))),
     };
     let text = parsed.text.unwrap_or_default();
     let text = text.trim();
@@ -778,4 +824,157 @@ fn decide(conn: &Connection, req: Request) -> Result<Response> {
             "alternatives": alternatives,
         }),
     ))
+}
+
+/// POST /corpus — teach the router a new exemplar. Embeds `text` and stores it
+/// as a Hash under `task:taught:<tier>:<seq>`; the HNSW index auto-indexes it,
+/// so similar prompts route to `tier` on the very next request.
+fn teach(req: Request) -> Result<Response> {
+    let parsed: TeachBody = match serde_json::from_slice(req.body()) {
+        Ok(p) => p,
+        Err(_) => return Ok(json_response(400, &serde_json::json!({"error": "body must be JSON"}))),
+    };
+    let text = parsed.text.unwrap_or_default();
+    let text = text.trim();
+    let tier = parsed.tier.unwrap_or_default();
+    let tier = tier.trim();
+    if text.is_empty() || tier.is_empty() {
+        return Ok(json_response(
+            400,
+            &serde_json::json!({"error": "fields 'text' and 'tier' are required"}),
+        ));
+    }
+    let label = parsed
+        .label
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or_else(|| format!("Taught — {tier}"));
+
+    let conn = open_conn()?;
+
+    // A monotonic sequence gives each taught exemplar a unique, stable key.
+    let seq = match conn
+        .execute(
+            "INCR",
+            &[RedisParameter::Binary(TAUGHT_SEQ_KEY.as_bytes().to_vec())],
+        )?
+        .into_iter()
+        .next()
+    {
+        Some(RedisResult::Int64(n)) => n,
+        Some(RedisResult::Binary(b)) => String::from_utf8_lossy(&b).parse().unwrap_or(0),
+        _ => 0,
+    };
+    let key = format!("{PREFIX}taught:{tier}:{seq}");
+
+    let embedding = floats_to_bytes(&embed(text)?);
+    conn.execute(
+        "HSET",
+        &[
+            RedisParameter::Binary(key.as_bytes().to_vec()),
+            RedisParameter::Binary(b"tier".to_vec()),
+            RedisParameter::Binary(tier.as_bytes().to_vec()),
+            RedisParameter::Binary(b"label".to_vec()),
+            RedisParameter::Binary(label.as_bytes().to_vec()),
+            RedisParameter::Binary(b"example".to_vec()),
+            RedisParameter::Binary(text.as_bytes().to_vec()),
+            RedisParameter::Binary(b"embedding".to_vec()),
+            RedisParameter::Binary(embedding),
+        ],
+    )?;
+
+    Ok(json_response(
+        200,
+        &serde_json::json!({
+            "taught": key,
+            "tier": tier,
+            "label": label,
+            "example": text,
+        }),
+    ))
+}
+
+/// GET /analytics — queries routed so far and the estimated savings vs. sending
+/// every query to the frontier model.
+fn analytics() -> Result<Response> {
+    let conn = open_conn()?;
+    let counts = read_stats(&conn)?;
+    let total: i64 = counts.values().sum();
+
+    let frontier_per_call = est_cost_per_call(ESCALATE_TIER)?;
+    let mut actual = 0.0;
+    for (tier, n) in &counts {
+        actual += (*n as f64) * est_cost_per_call(tier)?;
+    }
+    let baseline = (total as f64) * frontier_per_call;
+    let savings = baseline - actual;
+
+    Ok(json_response(
+        200,
+        &serde_json::json!({
+            "queries": total,
+            "by_tier": counts,
+            "est_actual_cost_usd": round_usd(actual),
+            "est_frontier_baseline_usd": round_usd(baseline),
+            "est_savings_usd": round_usd(savings),
+            "assumptions": {
+                "input_tokens_per_call": EST_INPUT_TOKENS,
+                "output_tokens_per_call": EST_OUTPUT_TOKENS,
+                "note": "savings are estimated — the router never sees real token usage",
+            },
+        }),
+    ))
+}
+
+/// GET /breakdown — the same numbers rolled up per model/tier.
+fn breakdown() -> Result<Response> {
+    let conn = open_conn()?;
+    let mut counts = read_stats(&conn)?;
+    counts.entry("cheap".to_string()).or_insert(0);
+    counts.entry(ESCALATE_TIER.to_string()).or_insert(0);
+    let frontier_per_call = est_cost_per_call(ESCALATE_TIER)?;
+    let total: i64 = counts.values().sum();
+
+    let mut rows = Vec::new();
+    for (tier, n) in &counts {
+        let per_call = est_cost_per_call(tier)?;
+        let cost = (*n as f64) * per_call;
+        let savings = (*n as f64) * frontier_per_call - cost;
+        rows.push(serde_json::json!({
+            "tier": tier,
+            "model": model_for_tier(tier)?,
+            "prompts": n,
+            "est_cost_usd": round_usd(cost),
+            "est_savings_vs_frontier_usd": round_usd(savings),
+        }));
+    }
+
+    Ok(json_response(200, &serde_json::json!({
+        "queries": total,
+        "models": rows,
+    })))
+}
+
+/// Round a dollar figure to 6 decimals so the JSON stays readable.
+fn round_usd(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
+}
+
+/// The component entry point. The HTTP trigger routes `/...` here, so we
+/// dispatch on method + path ourselves.
+#[http_component]
+fn handle(req: Request) -> Result<impl IntoResponse> {
+    let response = match (req.method(), req.path()) {
+        (&Method::Post, "/corpus") => teach(req)?,
+        (&Method::Get, "/analytics") => analytics()?,
+        (&Method::Get, "/breakdown") => breakdown()?,
+        (&Method::Post, _) => decide(req)?,
+        _ => json_response(
+            404,
+            &serde_json::json!({
+                "error": "not found",
+                "routes": ["POST /", "POST /corpus", "GET /analytics", "GET /breakdown"],
+            }),
+        ),
+    };
+    Ok(response)
 }

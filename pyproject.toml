@@ -17,6 +17,7 @@ dependencies = [
 #     uv run --extra client client/converse.py "..."
 client = [
     "boto3>=1.34.0",
+    "rich-click>=1.7.0",
 ]
 
 # The loader is run as a script — `uv run loader/load_intents.py` — so no

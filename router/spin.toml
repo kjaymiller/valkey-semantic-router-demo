@@ -44,6 +44,7 @@ pricing = { default = '{"eu.anthropic.claude-opus-4-8":[15.0,75.0],"eu.amazon.no
 assumed_input_tokens = { default = "500" }
 assumed_output_tokens = { default = "300" }
 
+
 [component.router]
 source = "target/wasm32-wasip1/release/router.wasm"
 # Grant the component the embedding model and outbound access to Valkey.

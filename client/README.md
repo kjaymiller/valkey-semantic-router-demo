@@ -1,10 +1,11 @@
-# client — call the router, then run the chosen Bedrock model
+# client — CLI for the router and chosen Bedrock model
 
 The Spin router is decision-only: it returns a `model` id for the prompt's
-complexity. `converse.py` closes the loop — it asks the router, then invokes the
-chosen model through the Bedrock **Converse** API. Converse is one interface
-across every Bedrock provider, so the cheap model (Amazon Nova Micro) and the
-frontier model (Claude Opus) run through the same call — only the id changes.
+complexity. `converse.py` exposes every router route from one CLI. Its
+`converse` command closes the loop — it asks the router, then invokes the chosen
+model through the Bedrock **Converse** API. Converse is one interface across
+every Bedrock provider, so the cheap model (Amazon Nova Micro) and the frontier
+model (Claude Opus) run through the same call — only the id changes.
 
 ## Prerequisites
 
@@ -20,17 +21,26 @@ frontier model (Claude Opus) run through the same call — only the id changes.
 
 ```bash
 # Easy prompt → routes to the cheap model, runs it, prints answer + token cost
-uv run client/converse.py "what's the capital of Japan"
+uv run client/converse.py converse "what's the capital of Japan"
 
 # Hard prompt → routes to the frontier model
-uv run client/converse.py "design a zero-downtime migration off our monolith"
+uv run client/converse.py converse "design a zero-downtime migration off our monolith"
 
 # Just the routing decision, no Bedrock call (no AWS creds needed)
-uv run client/converse.py --decide-only "summarize this paragraph"
+uv run client/converse.py decide "summarize this paragraph"
+
+# Teach a new live exemplar
+uv run client/converse.py teach frontier "debug a distributed transaction leak"
+
+# Read router-side estimates
+uv run client/converse.py analytics
+uv run client/converse.py breakdown
 ```
 
-Output shows the chosen tier and model, the answer, and the token usage with a
-rough cost estimate — so the right-sizing payoff is visible per call.
+The CLI uses [rich-click](https://github.com/ewels/rich-click): `--help` and the
+per-call output are colourized. Routing decisions, model answers, and utility
+JSON each print in their own panel, with the cheap/frontier tier accented. Run
+`uv run client/converse.py --help` to see the command list.
 
 ## Override the route, and teach it
 
@@ -54,10 +64,22 @@ updated even if you don't run the model. Both take `cheap` or `frontier`.
 
 ## Env
 
-| Var | Default | What |
-|-----|---------|------|
-| `ROUTER_URL` | `http://localhost:3000` | the running Spin router |
-| `AWS_REGION` | `us-east-1` | region for `bedrock-runtime` |
+| Command | Router route | What it does |
+|---------|--------------|--------------|
+| `decide "<prompt>"` | `POST /` | Print the routing decision only. |
+| `converse "<prompt>"` | `POST /` | Route, invoke Bedrock Converse, print answer + token cost. |
+| `teach TIER "<prompt>"` | `POST /corpus` | Add a live exemplar to the router corpus. |
+| `analytics` | `GET /analytics` | Show logged query counts and estimated savings. |
+| `breakdown` | `GET /breakdown` | Show estimated cost and savings by tier/model. |
+
+## Options & env
+
+The connection options read from env vars too, so a flag or an env var works:
+
+| Flag | Env | Default | What |
+|------|-----|---------|------|
+| `--router-url URL` | `ROUTER_URL` | `http://localhost:3000` | the running Spin router; applies to all commands |
+| `--region REGION` | `AWS_REGION` | `us-east-1` | region for `bedrock-runtime`; `converse` only |
 
 > The per-token prices in `converse.py` (`PRICING`) are illustrative. Confirm
 > current Bedrock pricing for your region before quoting them.
