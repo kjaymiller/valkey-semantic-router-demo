@@ -17,12 +17,12 @@ variable "service_prefix" {
 
 variable "cloud_name" {
   type        = string
-  default     = "aws-us-east-1"
-  description = "Aiven cloud where the service will be deployed (e.g. aws-us-east-1, google-europe-west1)."
+  default     = "do-nyc"
+  description = "Aiven cloud where the service will be deployed (e.g. do-nyc, aws-us-east-1, google-europe-west1)."
 }
 
 variable "valkey_plan" {
   type        = string
-  default     = "startup-4"
+  default     = "developer"
   description = "Service plan for Valkey. See https://aiven.io/pricing for options."
 }

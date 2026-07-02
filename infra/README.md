@@ -20,9 +20,9 @@ no separate vector database and nothing to host yourself.
 
 | Resource              | Default service name       | Default plan |
 |-----------------------|----------------------------|--------------|
-| `aiven_valkey.valkey` | `semantic-router-valkey`   | `startup-4`  |
+| `aiven_valkey.valkey` | `semantic-router-valkey`   | `developer`  |
 
-Deploys to `aws-us-east-1` by default. Override via the variables in
+Deploys to `do-nyc` by default. Override via the variables in
 `variables.tf`.
 
 ## Apply

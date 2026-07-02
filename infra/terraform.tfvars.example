@@ -11,5 +11,5 @@ aiven_project   = "your-aiven-project-name"
 
 # Optional overrides — defaults are sensible for a small dev/test setup.
 # service_prefix = "semantic-router"
-# cloud_name     = "aws-us-east-1"
-# valkey_plan    = "startup-4"
+# cloud_name     = "do-nyc"
+# valkey_plan    = "developer"
