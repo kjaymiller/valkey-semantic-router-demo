@@ -78,12 +78,6 @@ const K: usize = 5;
 /// The tier to escalate to when the decision is ambiguous (see below).
 const ESCALATE_TIER: &str = "frontier";
 
-/// Assumed tokens per call, used only to *estimate* savings in /analytics and
-/// /breakdown — the router never calls Bedrock, so it never sees real usage.
-/// These are deliberately round numbers; the savings figure is illustrative.
-const EST_INPUT_TOKENS: f64 = 500.0;
-const EST_OUTPUT_TOKENS: f64 = 300.0;
-
 /// Routing is decided by *which tier wins*, not by an absolute score: the
 /// nearest exemplar's tier is the answer. Spin's `all-minilm-l6-v2` produces
 /// low absolute cosines even for good matches, so an absolute floor would push
@@ -122,6 +116,16 @@ fn estimate_cost(pricing: &HashMap<String, (f64, f64)>, model_id: &str) -> Optio
     Some((in_tok / 1e6) * in_price + (out_tok / 1e6) * out_price)
 }
 
+/// Assumed total tokens (input + output) behind one costed call. The router
+/// never sees Bedrock's real token counts, so every cost number rests on this
+/// same fixed profile — which also lets us express savings per token without
+/// measuring tokens. Returns `None` if either variable is missing/unparseable.
+fn assumed_tokens_per_call() -> Option<f64> {
+    let in_tok: f64 = variables::get("assumed_input_tokens").ok()?.parse().ok()?;
+    let out_tok: f64 = variables::get("assumed_output_tokens").ok()?.parse().ok()?;
+    Some(in_tok + out_tok)
+}
+
 /// Parse the `pricing` Spin variable: JSON of model id → `[input, output]` USD
 /// per 1M tokens. Bad/missing entries just drop out (cost becomes unknown).
 fn pricing_table() -> HashMap<String, (f64, f64)> {
@@ -155,16 +159,6 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     } else {
         dot / (na * nb)
     }
-}
-
-/// Embed one string with Spin's built-in model and return the 384-dim vector.
-fn embed(text: &str) -> Result<Vec<f32>> {
-    let embed = llm::generate_embeddings(EmbeddingModel::AllMiniLmL6V2, &[text.to_string()])?;
-    embed
-        .embeddings
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("no embedding returned"))
 }
 
 /// Run an HNSW KNN with NOCONTENT and return the matched Hash keys.
@@ -330,7 +324,10 @@ struct LoggedQuery {
 /// nothing deletes), so a simple 1..=seq walk works.
 fn read_queries(conn: &Connection) -> Result<Vec<LoggedQuery>> {
     // GET returns the counter as a string payload (Nil → nothing logged yet).
-    let seq_reply = conn.execute("GET", &[RedisParameter::Binary(SEQ_KEY.as_bytes().to_vec())])?;
+    let seq_reply = conn.execute(
+        "GET",
+        &[RedisParameter::Binary(SEQ_KEY.as_bytes().to_vec())],
+    )?;
     let seq = match seq_reply.into_iter().next() {
         Some(RedisResult::Binary(b)) => String::from_utf8_lossy(&b).parse::<i64>().unwrap_or(0),
         Some(RedisResult::Int64(n)) => n,
@@ -343,12 +340,17 @@ fn read_queries(conn: &Connection) -> Result<Vec<LoggedQuery>> {
         let fields = hmget(
             conn,
             &key,
-            &["text", "tier", "model", "confidence", "cost", "baseline_cost"],
+            &[
+                "text",
+                "tier",
+                "model",
+                "confidence",
+                "cost",
+                "baseline_cost",
+            ],
         )?;
-        let as_str = |o: &Option<Vec<u8>>| {
-            o.as_ref()
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-        };
+        let as_str =
+            |o: &Option<Vec<u8>>| o.as_ref().map(|b| String::from_utf8_lossy(b).into_owned());
         let Some(text) = as_str(&fields[0]) else {
             continue; // gap (shouldn't happen) — skip
         };
@@ -357,7 +359,9 @@ fn read_queries(conn: &Connection) -> Result<Vec<LoggedQuery>> {
             text,
             tier: as_str(&fields[1]).unwrap_or_default(),
             model: as_str(&fields[2]).unwrap_or_default(),
-            confidence: as_str(&fields[3]).and_then(|s| s.parse().ok()).unwrap_or(0.0),
+            confidence: as_str(&fields[3])
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0),
             cost: as_str(&fields[4]).and_then(|s| s.parse().ok()),
             baseline_cost: as_str(&fields[5]).and_then(|s| s.parse().ok()),
         });
@@ -373,7 +377,13 @@ fn analytics(conn: &Connection) -> Result<serde_json::Value> {
     let totals = hmget(
         conn,
         TOTALS_KEY,
-        &["count", "cost_actual", "cost_baseline", "tier:cheap", "tier:frontier"],
+        &[
+            "count",
+            "cost_actual",
+            "cost_baseline",
+            "tier:cheap",
+            "tier:frontier",
+        ],
     )?;
     let num = |o: &Option<Vec<u8>>| -> f64 {
         o.as_ref()
@@ -390,6 +400,16 @@ fn analytics(conn: &Connection) -> Result<serde_json::Value> {
         0.0
     };
 
+    // Per-1M-token savings: divide total savings by the tokens those queries
+    // are assumed to have consumed (count × tokens-per-call), then scale to 1M
+    // so it reads on the same per-1M scale as the `pricing` table.
+    let total_tokens = count * assumed_tokens_per_call().unwrap_or(0.0);
+    let savings_per_1m = if total_tokens > 0.0 {
+        (savings / total_tokens) * 1e6
+    } else {
+        0.0
+    };
+
     Ok(serde_json::json!({
         "summary": {
             "queries_delivered": count as i64,
@@ -401,6 +421,8 @@ fn analytics(conn: &Connection) -> Result<serde_json::Value> {
             "estimated_cost_baseline_usd": (cost_baseline * 1e6).round() / 1e6,
             "estimated_savings_usd": (savings * 1e6).round() / 1e6,
             "estimated_savings_pct": (savings_pct * 100.0).round() / 100.0,
+            "estimated_savings_per_1m_tokens_usd": (savings_per_1m * 1e6).round() / 1e6,
+            "assumed_tokens_per_call": assumed_tokens_per_call().unwrap_or(0.0) as i64,
             "baseline": "every query answered by the frontier model",
         },
         "queries": queries,
@@ -441,16 +463,29 @@ fn breakdown(conn: &Connection) -> Result<serde_json::Value> {
 
     // Round the accumulated floats to whole micro-dollars for a clean report.
     let round6 = |x: f64| (x * 1e6).round() / 1e6;
+    // Assumed tokens behind each prompt — every cost rests on this same profile,
+    // so it's also how we turn a model's savings into a per-1M-token figure.
+    let tokens_per_call = assumed_tokens_per_call().unwrap_or(0.0);
+    let per_1m = |savings: f64, prompts: i64| -> f64 {
+        let tokens = prompts as f64 * tokens_per_call;
+        if tokens > 0.0 {
+            round6((savings / tokens) * 1e6)
+        } else {
+            0.0
+        }
+    };
     let models: serde_json::Value = by_model
         .into_iter()
         .map(|(model, s)| {
+            let savings = s.estimated_baseline_usd - s.estimated_cost_usd;
             (
                 model,
                 serde_json::json!({
                     "prompts": s.prompts,
                     "estimated_cost_usd": round6(s.estimated_cost_usd),
                     "estimated_baseline_usd": round6(s.estimated_baseline_usd),
-                    "estimated_savings_usd": round6(s.estimated_baseline_usd - s.estimated_cost_usd),
+                    "estimated_savings_usd": round6(savings),
+                    "estimated_savings_per_1m_tokens_usd": per_1m(savings, s.prompts),
                 }),
             )
         })
@@ -471,6 +506,8 @@ fn breakdown(conn: &Connection) -> Result<serde_json::Value> {
             "estimated_baseline_usd": round6(total_baseline),
             "estimated_savings_usd": round6(savings),
             "estimated_savings_pct": (savings_pct * 100.0).round() / 100.0,
+            "estimated_savings_per_1m_tokens_usd": per_1m(savings, queries.len() as i64),
+            "assumed_tokens_per_call": tokens_per_call as i64,
             "baseline": "every query answered by the frontier model",
         },
     }))
@@ -535,41 +572,6 @@ fn route(conn: &Connection, text: &str) -> Result<Vec<Candidate>> {
     Ok(candidates)
 }
 
-/// Bump the decision counter for `tier`. Best-effort: a logging failure must
-/// never fail the routing call, so the caller ignores the result.
-fn log_decision(conn: &Connection, tier: &str) -> Result<()> {
-    conn.execute(
-        "HINCRBY",
-        &[
-            RedisParameter::Binary(STATS_KEY.as_bytes().to_vec()),
-            RedisParameter::Binary(tier.as_bytes().to_vec()),
-            RedisParameter::Binary(b"1".to_vec()),
-        ],
-    )?;
-    Ok(())
-}
-
-/// Read the per-tier decision counts back from the stats Hash. HGETALL replies
-/// with a *flat* `[field, value, ...]` array, which Spin's redis interface can
-/// represent (unlike a nested FT.SEARCH reply).
-fn read_stats(conn: &Connection) -> Result<BTreeMap<String, i64>> {
-    let raw = conn.execute(
-        "HGETALL",
-        &[RedisParameter::Binary(STATS_KEY.as_bytes().to_vec())],
-    )?;
-    let mut counts = BTreeMap::new();
-    let mut it = raw.into_iter();
-    while let (Some(field), Some(value)) = (it.next(), it.next()) {
-        let (RedisResult::Binary(field), RedisResult::Binary(value)) = (field, value) else {
-            continue;
-        };
-        let tier = String::from_utf8_lossy(&field).into_owned();
-        let count = String::from_utf8_lossy(&value).parse::<i64>().unwrap_or(0);
-        counts.insert(tier, count);
-    }
-    Ok(counts)
-}
-
 #[derive(serde::Deserialize)]
 struct DecideBody {
     text: Option<String>,
@@ -598,12 +600,10 @@ fn teach_corpus(conn: &Connection, text: &str, tier: &str, label: Option<&str>) 
     let vec = embed_one(text)?;
     let id = incr(conn, TAUGHT_SEQ_KEY)?;
     let key = format!("{TASK_PREFIX}taught:{id}");
-    let label = label
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| match tier {
-            "cheap" => "Simple — small/cheap model".to_string(),
-            _ => "Complex — frontier model".to_string(),
-        });
+    let label = label.map(|s| s.to_string()).unwrap_or_else(|| match tier {
+        "cheap" => "Simple — small/cheap model".to_string(),
+        _ => "Complex — frontier model".to_string(),
+    });
     // Same field layout the loader writes, so route()'s HMGET reads it back
     // identically: tier / label / example / embedding (FLOAT32 bytes).
     hset(
@@ -710,9 +710,14 @@ fn handle(req: Request) -> Result<impl IntoResponse> {
 /// then record the decision for the analytics endpoint.
 fn decide(conn: &Connection, req: Request) -> Result<Response> {
     // Parse the request body: {"text": "..."}.
-    let parsed: RequestBody = match serde_json::from_slice(req.body()) {
+    let parsed: DecideBody = match serde_json::from_slice(req.body()) {
         Ok(p) => p,
-        Err(_) => return Ok(json_response(400, &serde_json::json!({"error": "body must be JSON"}))),
+        Err(_) => {
+            return Ok(json_response(
+                400,
+                &serde_json::json!({"error": "body must be JSON"}),
+            ))
+        }
     };
     let text = parsed.text.unwrap_or_default();
     let text = text.trim();
@@ -725,7 +730,11 @@ fn decide(conn: &Connection, req: Request) -> Result<Response> {
 
     // A forced tier must name a real tier, or model_for_tier would silently
     // fall through to the frontier model. Reject early instead.
-    let force_tier = parsed.force_tier.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let force_tier = parsed
+        .force_tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if let Some(ft) = force_tier {
         if !KNOWN_TIERS.contains(&ft) {
             return Ok(json_response(
@@ -824,157 +833,4 @@ fn decide(conn: &Connection, req: Request) -> Result<Response> {
             "alternatives": alternatives,
         }),
     ))
-}
-
-/// POST /corpus — teach the router a new exemplar. Embeds `text` and stores it
-/// as a Hash under `task:taught:<tier>:<seq>`; the HNSW index auto-indexes it,
-/// so similar prompts route to `tier` on the very next request.
-fn teach(req: Request) -> Result<Response> {
-    let parsed: TeachBody = match serde_json::from_slice(req.body()) {
-        Ok(p) => p,
-        Err(_) => return Ok(json_response(400, &serde_json::json!({"error": "body must be JSON"}))),
-    };
-    let text = parsed.text.unwrap_or_default();
-    let text = text.trim();
-    let tier = parsed.tier.unwrap_or_default();
-    let tier = tier.trim();
-    if text.is_empty() || tier.is_empty() {
-        return Ok(json_response(
-            400,
-            &serde_json::json!({"error": "fields 'text' and 'tier' are required"}),
-        ));
-    }
-    let label = parsed
-        .label
-        .filter(|l| !l.trim().is_empty())
-        .unwrap_or_else(|| format!("Taught — {tier}"));
-
-    let conn = open_conn()?;
-
-    // A monotonic sequence gives each taught exemplar a unique, stable key.
-    let seq = match conn
-        .execute(
-            "INCR",
-            &[RedisParameter::Binary(TAUGHT_SEQ_KEY.as_bytes().to_vec())],
-        )?
-        .into_iter()
-        .next()
-    {
-        Some(RedisResult::Int64(n)) => n,
-        Some(RedisResult::Binary(b)) => String::from_utf8_lossy(&b).parse().unwrap_or(0),
-        _ => 0,
-    };
-    let key = format!("{PREFIX}taught:{tier}:{seq}");
-
-    let embedding = floats_to_bytes(&embed(text)?);
-    conn.execute(
-        "HSET",
-        &[
-            RedisParameter::Binary(key.as_bytes().to_vec()),
-            RedisParameter::Binary(b"tier".to_vec()),
-            RedisParameter::Binary(tier.as_bytes().to_vec()),
-            RedisParameter::Binary(b"label".to_vec()),
-            RedisParameter::Binary(label.as_bytes().to_vec()),
-            RedisParameter::Binary(b"example".to_vec()),
-            RedisParameter::Binary(text.as_bytes().to_vec()),
-            RedisParameter::Binary(b"embedding".to_vec()),
-            RedisParameter::Binary(embedding),
-        ],
-    )?;
-
-    Ok(json_response(
-        200,
-        &serde_json::json!({
-            "taught": key,
-            "tier": tier,
-            "label": label,
-            "example": text,
-        }),
-    ))
-}
-
-/// GET /analytics — queries routed so far and the estimated savings vs. sending
-/// every query to the frontier model.
-fn analytics() -> Result<Response> {
-    let conn = open_conn()?;
-    let counts = read_stats(&conn)?;
-    let total: i64 = counts.values().sum();
-
-    let frontier_per_call = est_cost_per_call(ESCALATE_TIER)?;
-    let mut actual = 0.0;
-    for (tier, n) in &counts {
-        actual += (*n as f64) * est_cost_per_call(tier)?;
-    }
-    let baseline = (total as f64) * frontier_per_call;
-    let savings = baseline - actual;
-
-    Ok(json_response(
-        200,
-        &serde_json::json!({
-            "queries": total,
-            "by_tier": counts,
-            "est_actual_cost_usd": round_usd(actual),
-            "est_frontier_baseline_usd": round_usd(baseline),
-            "est_savings_usd": round_usd(savings),
-            "assumptions": {
-                "input_tokens_per_call": EST_INPUT_TOKENS,
-                "output_tokens_per_call": EST_OUTPUT_TOKENS,
-                "note": "savings are estimated — the router never sees real token usage",
-            },
-        }),
-    ))
-}
-
-/// GET /breakdown — the same numbers rolled up per model/tier.
-fn breakdown() -> Result<Response> {
-    let conn = open_conn()?;
-    let mut counts = read_stats(&conn)?;
-    counts.entry("cheap".to_string()).or_insert(0);
-    counts.entry(ESCALATE_TIER.to_string()).or_insert(0);
-    let frontier_per_call = est_cost_per_call(ESCALATE_TIER)?;
-    let total: i64 = counts.values().sum();
-
-    let mut rows = Vec::new();
-    for (tier, n) in &counts {
-        let per_call = est_cost_per_call(tier)?;
-        let cost = (*n as f64) * per_call;
-        let savings = (*n as f64) * frontier_per_call - cost;
-        rows.push(serde_json::json!({
-            "tier": tier,
-            "model": model_for_tier(tier)?,
-            "prompts": n,
-            "est_cost_usd": round_usd(cost),
-            "est_savings_vs_frontier_usd": round_usd(savings),
-        }));
-    }
-
-    Ok(json_response(200, &serde_json::json!({
-        "queries": total,
-        "models": rows,
-    })))
-}
-
-/// Round a dollar figure to 6 decimals so the JSON stays readable.
-fn round_usd(v: f64) -> f64 {
-    (v * 1e6).round() / 1e6
-}
-
-/// The component entry point. The HTTP trigger routes `/...` here, so we
-/// dispatch on method + path ourselves.
-#[http_component]
-fn handle(req: Request) -> Result<impl IntoResponse> {
-    let response = match (req.method(), req.path()) {
-        (&Method::Post, "/corpus") => teach(req)?,
-        (&Method::Get, "/analytics") => analytics()?,
-        (&Method::Get, "/breakdown") => breakdown()?,
-        (&Method::Post, _) => decide(req)?,
-        _ => json_response(
-            404,
-            &serde_json::json!({
-                "error": "not found",
-                "routes": ["POST /", "POST /corpus", "GET /analytics", "GET /breakdown"],
-            }),
-        ),
-    };
-    Ok(response)
 }

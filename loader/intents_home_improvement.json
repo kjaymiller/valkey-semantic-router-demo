@@ -1,0 +1,44 @@
+[
+  {
+    "tier": "cheap",
+    "label": "Simple — small/cheap model",
+    "examples": [
+      "What size drill bit do I need for a #8 wood screw?",
+      "How do I patch a small nail hole in drywall?",
+      "What's the standard height to hang a towel bar?",
+      "How many coats of primer should I use on bare drywall?",
+      "Convert 3/4 inch to millimeters for a plumbing fitting",
+      "What grit sandpaper should I use before painting trim?",
+      "How do I unclog a slow bathroom sink drain?",
+      "Which type of caulk should I use around a bathtub?",
+      "How do I reset a tripped GFCI outlet?",
+      "What's the difference between flat and eggshell paint?",
+      "How tight should I tighten a garden hose fitting?",
+      "How do I replace the flapper in a running toilet?",
+      "What's the right way to hang a picture on a plaster wall?",
+      "How do I measure a window for a replacement blind?",
+      "Which screwdriver fits a Phillips #2 screw?",
+      "How do I oil a squeaky door hinge?"
+    ]
+  },
+  {
+    "tier": "frontier",
+    "label": "Complex — frontier model",
+    "examples": [
+      "Plan a full kitchen remodel on a $20k budget, including the order of trades and where to splurge vs save",
+      "Is this load-bearing wall safe to remove, and what beam sizing would I need to span the opening?",
+      "Diagnose why my basement floods only during heavy rain and recommend a drainage fix with tradeoffs",
+      "Walk me through wiring a sub-panel to code for a detached garage, including grounding and permits",
+      "My 1920s house has knob-and-tube wiring — design a phased plan to modernize it safely",
+      "Should I repair or replace my 18-year-old HVAC system given these efficiency and repair-cost numbers?",
+      "Design a foundation underpinning approach for a house showing differential settlement cracks",
+      "Plan a bathroom-to-wet-room conversion with proper waterproofing, slope, and ventilation",
+      "Compare spray foam vs blown cellulose vs batt insulation for my climate zone and recommend one",
+      "Reconcile these conflicting contractor quotes and tell me which scope is actually correct",
+      "Sequence a whole-house renovation so plumbing, electrical, and drywall don't block each other",
+      "My deck feels bouncy — assess whether the joist span and footing depth meet code and how to fix it",
+      "Troubleshoot why my new circuit keeps tripping the breaker under load but not at idle",
+      "Plan the structural and permitting steps to add a second-story dormer to my roof"
+    ]
+  }
+]

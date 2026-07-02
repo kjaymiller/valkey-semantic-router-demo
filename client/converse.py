@@ -173,6 +173,8 @@ def render_decision(decision: dict) -> None:
     confidence = decision.get("confidence")
     if confidence is not None:
         table.add_row("confidence", f"{confidence}")
+    if decision.get("matched_example"):
+        table.add_row("closest match", Text(str(decision["matched_example"]), style="italic"))
     if decision.get("reason"):
         table.add_row("reason", str(decision["reason"]))
 
@@ -202,7 +204,23 @@ def render_json(title: str, data: dict) -> None:
 
 def render_breakdown(data: dict) -> None:
     """Pretty-print the per-model breakdown, with a useful empty state."""
-    rows = data.get("models") or []
+    # The router returns `by_model` keyed by model id; invert DEFAULT_MODELS so
+    # we can label each row with its tier. Unknown models fall back to "?".
+    model_to_tier = {model: tier for tier, model in DEFAULT_MODELS.items()}
+    by_model = data.get("by_model") or {}
+    rows = [
+        {
+            "tier": model_to_tier.get(model, "?"),
+            "model": model,
+            "prompts": stat.get("prompts", 0),
+            "est_cost_usd": stat.get("estimated_cost_usd", 0),
+            "est_savings_usd": stat.get("estimated_savings_usd", 0),
+            "est_savings_per_1m_usd": stat.get(
+                "estimated_savings_per_1m_tokens_usd", 0
+            ),
+        }
+        for model, stat in by_model.items()
+    ]
     if not rows:
         rows = [
             {
@@ -210,7 +228,8 @@ def render_breakdown(data: dict) -> None:
                 "model": model,
                 "prompts": 0,
                 "est_cost_usd": 0,
-                "est_savings_vs_frontier_usd": 0,
+                "est_savings_usd": 0,
+                "est_savings_per_1m_usd": 0,
             }
             for tier, model in DEFAULT_MODELS.items()
         ]
@@ -221,13 +240,15 @@ def render_breakdown(data: dict) -> None:
     table.add_column("prompts", justify="right")
     table.add_column("est cost", justify="right")
     table.add_column("est savings", justify="right")
+    table.add_column("savings / 1M tok", justify="right")
     for row in rows:
         table.add_row(
             str(row.get("tier", "")),
             str(row.get("model", "")),
             str(row.get("prompts", 0)),
             f"${row.get('est_cost_usd', 0):.6f}",
-            f"${row.get('est_savings_vs_frontier_usd', 0):.6f}",
+            f"${row.get('est_savings_usd', 0):.6f}",
+            f"${row.get('est_savings_per_1m_usd', 0):.2f}",
         )
     console.print(table)
 

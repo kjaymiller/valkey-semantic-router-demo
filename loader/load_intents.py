@@ -1,20 +1,24 @@
 """Seed Aiven for Valkey with the complexity vectors the router searches.
 
 This is the only place `valkey-py` runs. It executes once, offline, before the
-demo: it embeds every example utterance from `intents.py`, writes each as a
-Hash, and builds the Valkey Search HNSW index the Spin router queries at
-request time. After this runs, Valkey is self-contained — the router never
-needs Python or this script.
+demo: it embeds every example utterance from a corpus JSON file (default
+`intents.json`), writes each as a Hash, and builds the Valkey Search HNSW index
+the Spin router queries at request time. After this runs, Valkey is
+self-contained — the router never needs Python or this script.
 
-    uv run loader/load_intents.py          # build index + load vectors
-    uv run loader/load_intents.py --check  # also run a sample KNN query
-    uv run loader/load_intents.py --dump   # export the corpus to JSON (backup)
+    uv run loader/load_intents.py                              # build index + load vectors
+    uv run loader/load_intents.py --check                      # also run a sample KNN query
+    uv run loader/load_intents.py --intents intents_home_improvement.json  # seed a different corpus
+    uv run loader/load_intents.py --dump                       # export the corpus to JSON (backup)
+
+The corpus is a JSON array of `{tier, label, examples: [...]}` objects — edit it
+or pass `--intents PATH` (or set INTENTS_FILE) to swap domains, no code change.
 
 The router can be *taught* new exemplars at runtime (POST /corpus), which live
 only in Valkey under `task:taught:*`. A reseed here — and especially a
 `tofu destroy` — wipes them. So `--dump` exports every `task:*` exemplar to a
 JSON file, and a normal load re-adds any taught exemplars from that file after
-seeding the built-ins from `intents.py`. Dump before you tear down; the
+seeding the built-ins from the corpus file. Dump before you tear down; the
 knowledge the router learned then survives the next load.
 
 Embedding parity is the one thing that matters here. The router embeds the
@@ -36,7 +40,35 @@ import valkey
 from dotenv import load_dotenv
 from sentence_transformers import SentenceTransformer
 
-from intents import TASK_CLASSES
+# Which corpus to load: a JSON file of `[{tier, label, examples: [...]}, ...]`.
+# Defaults to `intents.json` next to this script; pass `--intents PATH` (or set
+# INTENTS_FILE) to seed a different domain, e.g. intents_home_improvement.json.
+INTENTS_FILE = os.getenv(
+    "INTENTS_FILE", os.path.join(os.path.dirname(__file__), "intents.json")
+)
+
+
+def load_task_classes(path: str) -> list[dict]:
+    """Read the corpus JSON and validate its shape.
+
+    Returns a list of `{tier, label, examples}` dicts — the same fields the old
+    `intents.py` dataclass carried, so the rest of the loader is unchanged.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        sys.exit(f"intents file not found: {path}")
+    except json.JSONDecodeError as e:
+        sys.exit(f"intents file {path} is not valid JSON: {e}")
+    if not isinstance(data, list):
+        sys.exit(f"intents file {path} must be a JSON array of task classes")
+    for tc in data:
+        if not (tc.get("tier") and isinstance(tc.get("examples"), list)):
+            sys.exit(f"each task class needs a 'tier' and an 'examples' list: {tc!r}")
+        tc.setdefault("label", tc["tier"])
+    return data
+
 
 # Spin's built-in embedding model. Must match what the router asks Spin for.
 EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
@@ -44,8 +76,8 @@ EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 INDEX = "tiers_idx"
 PREFIX = "task:"
 # Runtime-taught exemplars (POST /corpus) get this sub-prefix; the built-ins
-# from intents.py use `task:{tier}:{i}`. Dump/reload only carries the taught
-# ones — the built-ins are already in intents.py, the source of truth.
+# from the corpus JSON use `task:{tier}:{i}`. Dump/reload only carries the
+# taught ones — the built-ins are already in the corpus file, the source of truth.
 TAUGHT_PREFIX = "task:taught:"
 
 # Where --dump writes and a load reads the taught corpus back from. Lives next
@@ -88,7 +120,7 @@ def create_index(c: valkey.Valkey, dim: int) -> None:
     print(f"Created index {INDEX!r} (HNSW, DIM={dim}, COSINE) on {PREFIX}*")
 
 
-def load(c: valkey.Valkey, model: SentenceTransformer) -> int:
+def load(c: valkey.Valkey, model: SentenceTransformer, task_classes: list[dict]) -> int:
     """Write one Hash per example utterance. Returns the number written."""
     # Clear any vectors from a previous run so re-seeding is idempotent.
     old = list(c.scan_iter(match=f"{PREFIX}*"))
@@ -96,25 +128,25 @@ def load(c: valkey.Valkey, model: SentenceTransformer) -> int:
         c.delete(*old)
 
     n = 0
-    for task_class in TASK_CLASSES:
-        for i, example in enumerate(task_class.examples):
-            key = f"{PREFIX}{task_class.tier}:{i}"
+    for task_class in task_classes:
+        for i, example in enumerate(task_class["examples"]):
+            key = f"{PREFIX}{task_class['tier']}:{i}"
             c.hset(key, mapping={
-                "tier": task_class.tier,
-                "label": task_class.label,
+                "tier": task_class["tier"],
+                "label": task_class["label"],
                 "example": example,
                 "embedding": embed(model, example),
             })
             n += 1
-    print(f"Loaded {n} example vectors across {len(TASK_CLASSES)} tiers")
+    print(f"Loaded {n} example vectors across {len(task_classes)} tiers")
     return n
 
 
 def dump_corpus(c: valkey.Valkey, path: str = DUMP_PATH) -> int:
     """Export the runtime-taught exemplars (`task:taught:*`) to a JSON file.
 
-    Only the taught exemplars are dumped — the built-ins live in `intents.py`,
-    which is the source of truth and is always reloaded. We store the text,
+    Only the taught exemplars are dumped — the built-ins live in the corpus
+    JSON, which is the source of truth and is always reloaded. We store the text,
     tier, and label (not the raw embedding bytes): a reload re-embeds, so the
     file stays human-readable, diffable, and independent of the vector format.
     Returns the number exported.
@@ -216,6 +248,16 @@ def main() -> None:
         dump_corpus(c)
         return
 
+    # --intents PATH overrides which corpus JSON to seed (default: intents.json).
+    intents_path = INTENTS_FILE
+    if "--intents" in sys.argv:
+        i = sys.argv.index("--intents")
+        if i + 1 >= len(sys.argv):
+            sys.exit("--intents needs a path to a corpus JSON file")
+        intents_path = sys.argv[i + 1]
+    task_classes = load_task_classes(intents_path)
+    print(f"Corpus: {intents_path}")
+
     print(f"Loading embedding model {EMBED_MODEL} (first run downloads ~90 MB)...")
     model = SentenceTransformer(EMBED_MODEL)
     dim = model.get_sentence_embedding_dimension()
@@ -230,7 +272,7 @@ def main() -> None:
         dump_corpus(c)
 
     create_index(c, dim)
-    load(c, model)
+    load(c, model, task_classes)
     # Restore any runtime-taught exemplars a previous --dump saved. `load` wiped
     # them with the rest of task:*, so re-add them so a reseed keeps what the
     # router learned. No-op when there's no dump file.

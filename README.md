@@ -1,108 +1,122 @@
-# Model Router: right-size your AWS Bedrock calls by meaning with Spin + Aiven for Valkey
+# Semantic Model Router
 
-A small, AI-forward demo: a [Spin](https://spinframework.dev) component takes an
-incoming prompt, turns it into an embedding, runs a vector search against
-**Aiven for Valkey**, and decides *how hard the task is* — then routes it to the
-right-sized [AWS Bedrock](https://aws.amazon.com/bedrock/) model. Simple prompts
-go to a cheap model (Amazon Nova Micro); complex ones go to a frontier model
-(Claude Opus). Most traffic is easy, so right-sizing the model is where the cost
-savings live.
+A demo that routes each incoming prompt to a right-sized [AWS Bedrock](https://aws.amazon.com/bedrock/)
+model based on what the prompt *means*. A [Spin](https://spinframework.dev)
+component embeds the prompt, runs a vector search against **Aiven for Valkey**,
+and decides how hard the task is — then returns the model id to use.
 
-The whole routing decision happens inside one WebAssembly component (Rust →
-Wasm), so it runs with no language runtime and no sidecar — the kind of thing
-you push to the [Akamai](https://www.akamai.com/) edge. The router only
-*decides*; a thin client makes the actual Bedrock **Converse** call (one API
-across every Bedrock model, so right-sizing is just swapping the model id).
-
-```mermaid
-%%{init: {'flowchart': {'curve': 'stepBefore'}}}%%
-flowchart LR
-    user["Incoming prompt"]
-
-    subgraph spin["Spin component (Wasm — edge)"]
-        embed["llm.generate_embeddings/all-minilm-l6-v2"]
-        rank["KNN + exact cosine re-rank"]
-        route["pick tier → model id"]
-    end
-
-    subgraph vk["Aiven for Valkey"]
-        hashes["task:* Hashes"]
-        idx["tiers_idx/HNSW vector index"]
-    end
-
-    loader["loader (valkey-py)/embeds exemplars"]
-    client["client (boto3)/Bedrock Converse"]
-
-    user --> embed --> rank
-    loader -.->|"HSET + FT.CREATE (offline)"| hashes
-    hashes -.->|"auto-indexes"| idx
-    rank <-->|"FT.SEARCH KNN/+ HMGET"| idx
-    route --> client
-    client --> cheap["Amazon Nova Micro/(simple prompts)"]
-    client --> frontier["Claude Opus/(complex prompts)"]
-```
+The routing decision runs inside one WebAssembly component (Rust → Wasm), so
+there's no language runtime and no sidecar. The router only *decides*; a thin
+Python client makes the actual Bedrock **Converse** call. Because Converse is one
+API across every Bedrock model, right-sizing is just swapping the model id.
 
 ## How it works
 
-- **Spin embeds in-component.** `llm.generate_embeddings("all-minilm-l6-v2", …)`
-  turns the incoming prompt into a 384-dim vector using Spin's built-in model —
-  no external embedding API.
-- **Valkey is the whole data plane.** Aiven for Valkey stores the complexity
-  exemplars as Hashes and serves a Valkey Search **HNSW** vector index. There's
-  no separate vector database.
-- **Vector search picks the tier.** The component runs a KNN search for the
-  nearest exemplars, re-ranks the handful of candidates with an exact cosine,
-  and the winning exemplar names the complexity *tier* — which maps to a Bedrock
-  model id (from `spin.toml`, so you swap models without re-seeding).
-- **One Converse API, two models.** The router decides; the boto3 client invokes
-  the chosen model through Bedrock's **Converse** API — the same call for the
-  cheap and frontier models, only the id changes.
-- **Two embedding paths, one model.** The offline loader (Python `valkey-py`)
-  and the request-time router (Rust `spin_sdk::llm`) both use `all-MiniLM-L6-v2`,
-  so query and stored vectors live in the same space.
+Two paths: an offline loader seeds Valkey once, and the router serves decisions
+at request time.
 
-There's a deliberate engineering detail in the router worth knowing: Spin's
-outbound Redis/Valkey interface returns *scalar* replies only, so the KNN runs
-with `NOCONTENT` (a flat key list) and the score comes from a local exact
-cosine. The [`router/README.md`](router/README.md#how-the-routing-decision-is-made)
-explains why.
+```mermaid
+flowchart LR
+    caller([Caller])
+
+    subgraph router["Router · Spin / Wasm"]
+        logic["embed → KNN → re-rank<br/>decide tier → model id"]
+    end
+
+    valkey[("Aiven for Valkey<br/>exemplars · HNSW index · analytics")]
+    bedrock["AWS Bedrock<br/>cheap · frontier"]
+
+    caller -- "POST / {text}" --> router
+    router -- "FT.SEARCH / HMGET / log" --> valkey
+    router -- "{tier, model, confidence}" --> caller
+    caller -- "converse(model_id, prompt)" --> bedrock
+```
+
+The loader runs once to seed Valkey. It embeds each exemplar and builds the
+vector index the router queries:
+
+```mermaid
+flowchart LR
+    intents["intents.json/(tiers + examples)"]
+    loader["loader (valkey-py)/embed each exemplar"]
+
+    subgraph vk["Aiven for Valkey"]
+        hashes["task:* Hashes"]
+        idx["tiers_idx/HNSW index"]
+    end
+
+    intents --> loader
+    loader -->|"HSET vectors"| hashes
+    loader -->|"FT.CREATE"| idx
+    hashes -.->|"auto-indexes"| idx
+```
+
+At request time the router embeds the prompt, runs a KNN search against the
+index, re-ranks the nearest exemplars, and picks the tier they belong to. It
+returns `{ tier, model, confidence }` and logs the decision for analytics.
+
+## Components
+
+| Path | What it is |
+|------|------------|
+| [`router/`](router/README.md) | The Spin/Wasm component that makes the routing decision. |
+| [`loader/`](loader/) | Python script that embeds exemplars and builds the Valkey index. |
+| [`client/`](client/README.md) | Python CLI (`converse.py`) that calls the router and Bedrock. |
+| [`infra/`](infra/README.md) | OpenTofu config that provisions Aiven for Valkey. |
 
 ## Quickstart
 
 You need [Spin](https://spinframework.dev/v3/install) ≥ 3.0, the
-[Rust toolchain](https://rustup.rs/) with the `wasm32-wasip1` target (builds the
-router), [`uv`](https://docs.astral.sh/uv/) + Python 3.10+ (runs the loader and
-the Bedrock client), and an [Aiven account](https://console.aiven.io).
-([OpenTofu](https://opentofu.org/)/[Terraform](https://developer.hashicorp.com/terraform)
-is optional — you can create the Valkey service in the Console instead. The
-optional `mise.toml.example` pins all of these for you.)
+[Rust toolchain](https://spinframework.dev/v3/rust-components#building-spin-components-in-rust)
+with the `wasm32-wasip1` target (to build the router),
+[`uv`](https://docs.astral.sh/uv/) + Python 3.10+ (for the loader and client),
+and an Aiven for Valkey instance.
+
+The project uses [mise](https://mise.jdx.dev/) to pin those tools and wrap the
+flow in tasks. It isn't required — the loader and router run fine with plain
+`uv run` / `spin build` and a `.env` — but the tasks are the fastest path, so
+the steps below use them. Copy the example config to opt in:
 
 ```bash
-# 1. Provision Aiven for Valkey.
-#    Either click "Create service" once in https://console.aiven.io/,
-#    or use the OpenTofu config in ./infra (see infra/README.md):
-cp infra/terraform.tfvars.example infra/terraform.tfvars   # add your API token
-tofu -chdir=infra init && tofu -chdir=infra apply
-
-# 2. Tell the loader where Valkey is.
-cp .env.example .env
-#    Paste your service URI into .env. From OpenTofu:
-#      tofu -chdir=infra output -raw valkey_url
-
-# 3. Embed the complexity exemplars and build the Valkey Search index (once).
-#    --check prints a few sample routes so you can see it working.
-uv run loader/load_intents.py --check
-
-# 4. Build and run the Spin router (Rust → Wasm). It reads the SAME Valkey URI
-#    as two vars. Needs the Rust toolchain + wasm32-wasip1 target (see below).
-cd router
-VK_URL="$(tofu -chdir=../infra output -raw valkey_url)"
-export SPIN_VARIABLE_valkey_address="$VK_URL"
-export SPIN_VARIABLE_valkey_host="rediss://$(echo "$VK_URL" | sed -E 's#.*@##')"
-spin build --up
+cp mise.toml.example mise.toml
+cp fnox.toml.example fnox.toml   # age-encrypted secrets, used by the tasks
+age-keygen -o age.txt            # then put the public key in fnox.toml `recipients`
+mise install                     # installs OpenTofu, uv, Spin, Rust + wasm target
 ```
 
-Then route some prompts (just the decision):
+fnox keeps the Aiven token and connection URL age-encrypted at rest — see
+[`fnox.toml.example`](fnox.toml.example) for the key setup.
+
+> Prefer raw commands or a different toolchain? Every task is a thin wrapper —
+> open `mise.toml` to see the exact `tofu` / `uv run` / `spin` line it runs.
+
+### 1. Provision Aiven for Valkey
+
+The OpenTofu config in [`infra/`](infra/README.md) stands up one Aiven for
+Valkey service. The mise tasks store the Aiven API token and connection URL in
+fnox (age-encrypted), so no secret touches disk in plaintext:
+
+```bash
+mise run secrets-init   # prompts for your Aiven API token + project
+mise run setup          # tofu apply, then saves VALKEY_URL into fnox
+```
+
+See [`infra/README.md`](infra/README.md) for what gets created, the Aiven
+Console alternative, and the underlying `tofu` commands.
+
+### 2. Load the complexity exemplars
+
+```bash
+mise run load   # embed exemplars, FT.CREATE the HNSW index; --check prints sample routes
+```
+
+### 3. Build and run the Spin router
+
+```bash
+mise run serve   # spin build --up, with the Valkey vars wired from fnox
+```
+
+Route some prompts (this returns the decision only, no Bedrock call):
 
 ```bash
 curl -s localhost:3000 -d '{"text":"what is the capital of Japan"}' | jq
@@ -110,41 +124,46 @@ curl -s localhost:3000 -d '{"text":"what is the capital of Japan"}' | jq
 
 curl -s localhost:3000 -d '{"text":"design a zero-downtime database migration"}' | jq
 # → { "tier": "frontier", "model": "eu.anthropic.claude-opus-4-8", ... }
-
-# Every decision is logged — see the queries delivered and estimated savings:
-curl -s localhost:3000/analytics | jq
-# → { "summary": { "queries_delivered": 2, "estimated_savings_usd": 0.03, ... }, ... }
-
-# Or roll it up per model — prompts, cost, and savings for each:
-curl -s localhost:3000/breakdown | jq
-# → { "by_model": { "...nova-micro...": { "prompts": 8, ... } }, "totals": { ... } }
-
-# Wrong tier? Override one call with force_tier, or teach the router for good:
-curl -s localhost:3000 -d '{"text":"a borderline prompt","force_tier":"frontier"}' | jq
-curl -s localhost:3000/corpus -d '{"text":"treat prompts like this as hard","tier":"frontier"}' | jq
-# → the new exemplar is indexed immediately; similar prompts now route to frontier
 ```
 
-To actually run the chosen model, use the client (needs AWS creds + Bedrock
-model access — see [`client/README.md`](client/README.md)):
+Every decision is logged. Roll them up with the analytics tasks:
 
 ```bash
-uv sync --extra client
-uv run client/converse.py converse "summarize this paragraph in one line: ..."
+mise run analytics
+# → { "summary": { "queries_delivered": 2, "estimated_savings_usd": 0.03, ... }, ... }
+
+mise run breakdown   # per-model: prompts, cost, and savings
+# → { "by_model": { "...nova-micro...": { "prompts": 8, ... } }, "totals": { ... } }
+```
+
+If a prompt routes to the wrong tier, teach the router. The new exemplar is
+indexed immediately, so similar prompts route there from then on:
+
+```bash
+mise run teach -- frontier "treat prompts like this as hard"
+```
+
+### 4. Run the chosen model
+
+To call Bedrock (needs AWS creds + Bedrock model access — see
+[`client/README.md`](client/README.md)):
+
+```bash
+mise run converse -- "summarize this paragraph in one line: ..."
 # → routes to the cheap model, calls Bedrock Converse, prints answer + token cost
 ```
 
-Taught the router anything at runtime (`POST /corpus`)? Export it first so it
-survives the teardown — `tofu destroy` deletes the whole Valkey service:
+### 5. Tear down
+
+If you taught the router anything at runtime, export it first — `destroy`
+deletes the whole Valkey service:
 
 ```bash
-uv run loader/load_intents.py --dump   # → loader/corpus_dump.json
+mise run dump      # → loader/corpus_dump.json (the next `load` re-adds these)
+mise run destroy   # tofu destroy — stops the meter
 ```
 
-The next `load` re-adds those exemplars on top of the built-ins automatically.
-When you're done, stop the meter: `tofu -chdir=infra destroy`.
-
-## The `converse` client commands
+## The `converse` client
 
 `client/converse.py` exposes every router route. The `converse` command closes
 the loop: it POSTs your prompt to the router, reads the chosen `model` id, and
@@ -167,9 +186,8 @@ uv run client/converse.py breakdown
 ```
 
 The CLI is built on [rich-click](https://github.com/ewels/rich-click), so
-`--help` and the per-call output are colourized (the cheap/frontier tiers get
-their own accents). Decisions, answers, and JSON utility responses each print in
-their own panel.
+`--help` and the per-call output are colorized (the cheap and frontier tiers get
+their own accents).
 
 | Command / option | Router route | What it does |
 |------------------|--------------|--------------|
@@ -182,7 +200,7 @@ their own panel.
 | `--region REGION` | `converse` only | Region for `bedrock-runtime`. Defaults to `AWS_REGION` env or `us-east-1`. |
 | `--help` | all | Show the rich usage screen. |
 
-The two connection options also read from env vars, so either works:
+Both connection options also read from env vars:
 
 | Var | Default | What |
 |-----|---------|------|
@@ -192,13 +210,12 @@ The two connection options also read from env vars, so either works:
 See [`client/README.md`](client/README.md) for prerequisites (AWS creds, Bedrock
 model access).
 
-## Why right-size?
+## Why route by tier
 
-The frontier and cheap models can differ by ~100–400× per token, but most
-support/agent traffic is easy — lookups, formatting, short Q&A — and a small
-model handles it just as well. Routing each prompt to the smallest model that
-can do the job is the difference between paying frontier prices for everything
-and paying them only when the task earns it.
+Frontier and cheap models can differ by ~100–400× per token. Most
+support and agent traffic is easy — lookups, formatting, short Q&A — and a small
+model handles it well. Routing each prompt to the smallest model that can do the
+job avoids paying frontier prices for everything.
 
 | Tier | Model (default) | ~$ / 1M in | ~$ / 1M out |
 |------|-----------------|-----------|-------------|
@@ -209,64 +226,32 @@ and paying them only when the task earns it.
 > Swap either model in `router/spin.toml` (`model_frontier` / `model_cheap`)
 > without re-seeding Valkey.
 
-To see the savings on *your* traffic, the router logs every decision and
-`GET /analytics` adds them up — actual cost vs. a frontier-everything baseline.
-See [`router/README.md`](router/README.md#analytics-estimated-savings).
+The router logs every decision, and `GET /analytics` adds them up — actual cost
+vs. a frontier-everything baseline. See
+[`router/README.md`](router/README.md#analytics-estimated-savings).
 
-### Going further: cache the answers
+### Possible extension: cache the answers
 
-Right-sizing cuts the *price per call*; caching cuts the *number of calls*. The
-demo doesn't cache today — every prompt is a fresh Bedrock call — but the
-obvious next step is a **response cache in Valkey** (the service is already in
-the data plane):
+Right-sizing cuts the price per call; caching would cut the number of calls. The
+demo doesn't cache — every prompt is a fresh Bedrock call — but Valkey is
+already in the data plane, so a response cache is a natural next step:
 
 - **Exact-match:** key Valkey on a hash of `(prompt, model)`, store the Converse
-  response with a TTL, and skip Bedrock on a repeat. Lives in the client, not
-  the Wasm router (the router stays decision-only).
-- **Semantic:** reuse the embedding the router *already computes* to find a
-  near-duplicate earlier question and serve its cached answer — a hit avoids the
-  model call entirely. Most on-brand, since it's the same vector machinery.
-
-## Repo layout
-
-```
-semantic-router-demo/
-├── README.md                  # you are here
-├── .env.example               # VALKEY_URL for the loader, copy to .env
-├── pyproject.toml             # uv deps: loader, + [client] extra for boto3
-│
-├── infra/                     # OpenTofu: one Aiven for Valkey service
-│   ├── main.tf  variables.tf  outputs.tf
-│   ├── terraform.tfvars.example
-│   └── README.md
-│
-├── loader/                    # offline seed — the only place valkey-py runs
-│   ├── intents.py             # the complexity tiers + example prompts
-│   └── load_intents.py        # embed exemplars, FT.CREATE HNSW, HSET vectors
-│
-├── router/                    # the Spin component (Rust → Wasm) — Phase 2 demo
-│   ├── src/lib.rs             # http_component: embed → KNN → re-rank → pick model
-│   ├── Cargo.toml             # spin-sdk + serde, the Wasm build deps
-│   ├── spin.toml              # ai_models, Valkey vars, tier→model ids
-│   └── README.md              # the request path in detail
-│
-├── client/                    # closes the loop — calls Bedrock Converse
-│   ├── converse.py            # ask router → invoke chosen model → print cost
-│   └── README.md
-│
-├── docs/
-│   └── phase-3-workshop.md    # the guided, build-it-yourself lab
-│
-├── mise.toml.example          # OPTIONAL toolchain + tasks (copy to mise.toml)
-└── fnox.toml.example          # OPTIONAL age-encrypted secrets (copy to fnox.toml)
-```
+  response with a TTL, and skip Bedrock on a repeat. This lives in the client,
+  not the Wasm router (the router stays decision-only).
+- **Semantic:** reuse the embedding the router already computes to find a
+  near-duplicate earlier question and serve its cached answer, avoiding the
+  model call entirely.
 
 ## Adding or changing tiers
 
-Everything routable lives in [`loader/intents.py`](loader/intents.py). Add a
-`TaskClass` (a whole new tier) or more `examples` to an existing one, re-run the
-loader, and the router picks it up on the next request — no rebuild, because the
-corpus lives in Valkey, not in the component. The tier→model mapping lives in
+Everything routable lives in [`loader/intents.json`](loader/intents.json) — a
+JSON array of `{ "tier", "label", "examples": [...] }` objects. Add an object (a
+new tier) or more `examples` to an existing one, re-run the loader, and the
+router picks it up on the next request. No rebuild is needed, because the corpus
+lives in Valkey, not in the component. Point the loader at a different file with
+`--intents loader/intents_home_improvement.json` (or set `INTENTS_FILE`) to swap
+the whole domain. The tier→model mapping lives in
 [`router/spin.toml`](router/spin.toml), so swapping a model is a config change.
 
 ## Reference docs

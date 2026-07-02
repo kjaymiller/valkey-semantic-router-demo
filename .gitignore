@@ -26,3 +26,4 @@ infra/.terraform/
 # Scratch
 *.tmp
 router/target/
+.DS_Store

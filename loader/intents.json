@@ -1,0 +1,38 @@
+[
+  {
+    "tier": "cheap",
+    "label": "Simple — small/cheap model",
+    "examples": [
+      "What's the capital of France?",
+      "Convert this date to ISO 8601: March 3, 2026",
+      "Translate \"good morning\" into Spanish",
+      "Is this sentence positive or negative: I love this product",
+      "Reformat this list as a JSON array",
+      "What's 15% of 240?",
+      "Fix the grammar in this sentence",
+      "Summarize this paragraph in one line",
+      "Extract the email address from this text",
+      "Turn these bullet points into a short paragraph",
+      "What day of the week is 2026-01-01?",
+      "Give me a synonym for \"happy\""
+    ]
+  },
+  {
+    "tier": "frontier",
+    "label": "Complex — frontier model",
+    "examples": [
+      "Design a fault-tolerant message queue with exactly-once delivery semantics",
+      "Our checkout conversion dropped 12% after the redesign — walk me through how you'd diagnose the cause",
+      "Refactor this 800-line service into clean modules and explain the tradeoffs of each boundary",
+      "Compare event sourcing vs a CRUD model for our ledger, and recommend one with justification",
+      "Plan a zero-downtime migration from our Postgres monolith to sharded tenants",
+      "Write a proof that this concurrent algorithm is free of deadlock",
+      "The requirements here are contradictory — reconcile them and propose a coherent spec",
+      "Analyze this incident timeline and produce a root-cause writeup with contributing factors",
+      "Given these three competing architectures, weigh cost, latency, and operability and pick one",
+      "Debug why this distributed transaction occasionally leaves orphaned records",
+      "Draft a phased rollout strategy for this feature, including risks and rollback criteria",
+      "Reason through the edge cases of this date-handling code across time zones and DST"
+    ]
+  }
+]

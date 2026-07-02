@@ -79,6 +79,13 @@ description = "Embed the complexity exemplars and build the Valkey Search index 
 shell = "bash -c"
 run = "fnox exec -- uv run loader/load_intents.py --check"
 
+[tasks.load-corpus]
+description = "Like load, but seed a specific corpus JSON. Usage: mise run load-corpus -- loader/intents_home_improvement.json"
+shell = "bash -c"
+# Forwards the file path through --intents so the loader seeds it instead of the
+# default intents.json. Any extra args (e.g. the path) land in $@.
+run = 'fnox exec -- uv run loader/load_intents.py --check --intents "$@"'
+
 [tasks.dump]
 description = "Export the runtime-taught corpus (task:taught:*) to loader/corpus_dump.json so it survives a reseed or tofu destroy."
 shell = "bash -c"
